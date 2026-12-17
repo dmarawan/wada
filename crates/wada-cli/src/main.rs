@@ -21,7 +21,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Plan Windows VM preparation. Apply or undo only after confirmation.
+    /// Plan preparing this Windows or Linux to boot as the VM. Apply or undo only after confirmation.
     Prepare(prepare::Options),
     /// Check whether the other OS can be booted as a VM here. Only reads; changes nothing.
     Doctor {

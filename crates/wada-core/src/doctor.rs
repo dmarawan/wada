@@ -853,6 +853,7 @@ mod tests {
                     disk: disk.into(),
                     number,
                 }],
+                root: None,
             },
         }
     }
@@ -1408,6 +1409,7 @@ mod tests {
             disks: vec![dual_boot(shut_down()), sdb],
             source: Source::Host {
                 running_system: vec![at("/dev/sda", 4), at("/dev/sdb", 1)],
+                root: None,
             },
         };
         let report = diagnose(linux_host(true), scan);
@@ -1497,6 +1499,7 @@ mod tests {
     fn an_unreadable_disk_hint_fits_the_host() {
         let host = || Source::Host {
             running_system: Vec::new(),
+            root: None,
         };
         let denied = io::ErrorKind::PermissionDenied;
         assert_eq!(

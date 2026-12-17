@@ -12,7 +12,7 @@ use crate::gpt::{GptError, GptPartition, GptTable, read_at};
 use crate::guid::{Guid, types};
 use crate::ntfs::{WindowsState, windows_state};
 use crate::probe::{Filesystem, PROBE_LEN, probe};
-use crate::scan::{DiskScan, Scan, Source, TableKind, Usage};
+use crate::scan::{DiskScan, Layer, Scan, Source, TableKind, Usage};
 
 pub mod esp;
 pub mod planner;
@@ -156,33 +156,68 @@ fn scanned_disk<'a>(scan: &'a Scan, path: &str) -> Result<&'a DiskScan, Rejectio
     Ok(disk)
 }
 
-fn check_root(scan: &Scan) -> Result<(), Rejection> {
-    if matches!(scan.source, Source::Images) {
+/// Accept the running system only when Wada can name the one partition it
+/// lives on and every device in between: `/` mounted from the partition
+/// itself, or from a single LUKS mapping of it (T37). LVM, RAID, several
+/// partitions or any other layer stay refused, since part of them could be
+/// on the guest's disk without Wada seeing it.
+fn check_root(scan: &Scan, kernel: &KernelDisk) -> Result<(), Rejection> {
+    let Source::Host {
+        running_system,
+        root,
+    } = &scan.source
+    else {
         return Ok(());
-    }
-    // T17 can return several leaves or a single PV under a mapper. Restrict
-    // v1 to a positively identified partition mounted directly at /.
-    let [root] = scan.running_system() else {
+    };
+    let ([leaf], Some(stack)) = (running_system.as_slice(), root) else {
         return Err(Rejection::Root);
     };
-    let disk = scanned_disk(scan, &root.disk)?;
+    if stack.partition != *leaf || !matches!(stack.fstype.as_str(), "ext4" | "xfs" | "btrfs") {
+        return Err(Rejection::Root);
+    }
+    let mapping = match stack.layers.as_slice() {
+        [] => None,
+        [Layer::Luks { device }] => Some(device),
+        _ => return Err(Rejection::Root),
+    };
+    // On another disk, the whole chain is off the guest's disk: sysfs has
+    // shown it is a single chain, so nothing of it can reach this disk.
+    if stack.disk_device != kernel.device.to_string() {
+        return Ok(());
+    }
+    // On this disk, the scan of its partitions must agree with sysfs.
+    if leaf.disk != kernel.path {
+        return Err(Rejection::Root);
+    }
+    let disk = scanned_disk(scan, &leaf.disk)?;
     let part = disk
         .partitions
         .iter()
-        .find(|p| p.number == root.number)
+        .find(|p| p.number == leaf.number)
         .ok_or(Rejection::Root)?;
-    if !matches!(
-        part.filesystem,
-        Filesystem::Ext | Filesystem::Xfs | Filesystem::Btrfs
-    ) || !part
-        .in_use
-        .iter()
-        .any(|u| matches!(u, Usage::Mounted { at } if at == "/"))
-        || part
-            .in_use
-            .iter()
-            .any(|u| matches!(u, Usage::HeldBy { .. }))
-    {
+    let agrees = match mapping {
+        None => {
+            matches!(
+                part.filesystem,
+                Filesystem::Ext | Filesystem::Xfs | Filesystem::Btrfs
+            ) && part
+                .in_use
+                .iter()
+                .any(|u| matches!(u, Usage::Mounted { at } if at == "/"))
+                && !part
+                    .in_use
+                    .iter()
+                    .any(|u| matches!(u, Usage::HeldBy { .. }))
+        }
+        Some(mapping) => {
+            part.filesystem == Filesystem::Luks
+                && part.in_use
+                    == [Usage::HeldBy {
+                        device: mapping.clone(),
+                    }]
+        }
+    };
+    if !agrees {
         return Err(Rejection::Root);
     }
     Ok(())
@@ -199,7 +234,7 @@ pub fn validate<R: Read + Seek>(
 ) -> Result<ValidatedLayout, Rejection> {
     let table = strict::read(reader, kernel.geometry)?;
     check_extents(&table, kernel)?;
-    check_root(scan)?;
+    check_root(scan, kernel)?;
     let disk = scanned_disk(scan, &kernel.path)?;
     if disk.size != Some(kernel.geometry.bytes) || disk.partitions.len() != table.partitions.len() {
         return Err(Rejection::StaleScan);

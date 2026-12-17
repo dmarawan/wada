@@ -71,6 +71,30 @@ pub struct PartitionRef {
     pub number: u32,
 }
 
+/// The devices between the filesystem at `/` and the one partition it
+/// lives on, each the only holder of the one below it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootStack {
+    pub partition: PartitionRef,
+    /// The partition's disk, as "major:minor".
+    pub disk_device: String,
+    /// The devices above the partition, lowest first. Empty when `/` is
+    /// mounted from the partition itself.
+    pub layers: Vec<Layer>,
+    /// The filesystem type at `/`, as the kernel names it, such as `btrfs`.
+    pub fstype: String,
+}
+
+/// One device in a [`RootStack`], by its kernel name such as `dm-0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Layer {
+    /// An open LUKS volume: a device-mapper device whose UUID starts with
+    /// `CRYPT-LUKS`, which cryptsetup gives every LUKS1 and LUKS2 mapping.
+    Luks { device: String },
+    /// Anything else: LVM, other device-mapper targets, md, loop.
+    Other { device: String },
+}
+
 /// The disks `doctor` looks at, and where they come from.
 #[derive(Debug, Clone)]
 pub struct Scan {
@@ -87,6 +111,10 @@ pub enum Source {
         /// more than one partition); on Windows, the one holding the
         /// `Windows` directory. Empty when Wada could not find them.
         running_system: Vec<PartitionRef>,
+        /// How `/` sits on its partition, when that is one chain Wada could
+        /// follow link by link (Linux only; `None` on Windows or when the
+        /// chain branches, loops or is missing).
+        root: Option<RootStack>,
     },
     /// Disk image files. No system is running from them.
     Images,
@@ -95,7 +123,7 @@ pub enum Source {
 impl Scan {
     pub fn running_system(&self) -> &[PartitionRef] {
         match &self.source {
-            Source::Host { running_system } => running_system,
+            Source::Host { running_system, .. } => running_system,
             Source::Images => &[],
         }
     }

@@ -107,12 +107,16 @@ fn scan(file: &mut File, kernel: &KernelDisk) -> Result<Scan> {
     // Only read this enrolled disk. Require a direct host root on it for
     // now, so no unknown second disk or mapper is assumed to be safe.
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
-    let running_system = linux::root_partitions(Path::new("/sys"), &mountinfo, |path| {
+    let devnum_of = |path: &Path| {
         let m = fs::metadata(path).ok()?;
         m.file_type()
             .is_block_device()
             .then(|| dev(m.rdev()).to_string())
-    });
+    };
+    let running_system = linux::root_partitions(Path::new("/sys"), &mountinfo, devnum_of);
+    // The root's own disk is not scanned here: the firewall accepts a root
+    // on another disk from its sysfs chain alone (T37).
+    let root = linux::root_stack(Path::new("/sys"), &mountinfo, devnum_of);
     let mounts = linux::parse_mountinfo(&mountinfo);
     let mut disk = scan_disk(file, kernel.path.clone(), &[kernel.geometry.logical]);
     disk.size = Some(kernel.geometry.bytes);
@@ -141,7 +145,10 @@ fn scan(file: &mut File, kernel: &KernelDisk) -> Result<Scan> {
     }
     Ok(Scan {
         disks: vec![disk],
-        source: Source::Host { running_system },
+        source: Source::Host {
+            running_system,
+            root,
+        },
     })
 }
 

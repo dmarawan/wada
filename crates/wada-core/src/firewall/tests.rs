@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use super::*;
-use crate::scan::{PartitionRef, scan_disk};
+use crate::scan::{Layer, PartitionRef, RootStack, scan_disk};
 use crate::testutil::{DiskImage, NtfsImage, Part, stamp};
 
 const MIB: usize = 1 << 20;
@@ -171,40 +171,203 @@ fn rejects_stale_scan_wrong_selection_and_busy_guest_but_allows_mounted_esp() {
     ));
 }
 
-#[test]
-fn requires_one_direct_host_root_even_for_a_stack_with_one_leaf() {
-    let bytes = image(512);
-    let (k, mut scan, selection) = inputs(&bytes, 512);
-    let root = PartitionRef {
+/// A host scan of the test image, `/` on partition 4 ("host") through
+/// `layers`, with the scan's view of partition 4 set to `usage`.
+fn host_scan(scan: &mut Scan, disk_device: &str, layers: Vec<Layer>, usage: Vec<Usage>) {
+    let leaf = PartitionRef {
         disk: "image".into(),
         number: 4,
     };
     for p in &mut scan.disks[0].partitions {
         p.path = Some(format!("image{}", p.number));
     }
-    let parts = &mut scan.disks[0].partitions;
-    parts[3].in_use.push(Usage::Mounted { at: "/".into() });
+    scan.disks[0].partitions[3].in_use = usage;
+    scan.source = Source::Host {
+        running_system: vec![leaf.clone()],
+        root: Some(RootStack {
+            partition: leaf,
+            disk_device: disk_device.into(),
+            layers,
+            fstype: "btrfs".into(),
+        }),
+    };
+}
+
+fn luks(device: &str) -> Layer {
+    Layer::Luks {
+        device: device.into(),
+    }
+}
+
+fn held_by(device: &str) -> Usage {
+    Usage::HeldBy {
+        device: device.into(),
+    }
+}
+
+fn mounted_root() -> Usage {
+    Usage::Mounted { at: "/".into() }
+}
+
+/// The test image with its "host" partition holding `fs`.
+fn image_with_host(sector: u64, fs: Filesystem) -> Vec<u8> {
+    let m = MIB as u64 / sector;
+    let mut bytes = image(sector);
+    let host = DiskImage::new(8 * MIB, sector)
+        .partition(Part::new(types::LINUX_FILESYSTEM, 4 * m, 5 * m - 1, "host").with_fs(fs))
+        .build();
+    let at = 4 * MIB;
+    bytes[at..at + MIB].copy_from_slice(&host[at..at + MIB]);
+    bytes
+}
+
+#[test]
+fn requires_one_identified_host_root_chain() {
+    let bytes = image(512);
+    let (k, mut scan, selection) = inputs(&bytes, 512);
     let check = |s: &Scan| validate(&mut Cursor::new(&bytes), &k, s, &selection);
-    for running_system in [
+    let this_disk = k.device.to_string();
+
+    // Direct on this disk: accepted, and the scan must agree.
+    host_scan(&mut scan, &this_disk, vec![], vec![mounted_root()]);
+    check(&scan).unwrap();
+    host_scan(
+        &mut scan,
+        &this_disk,
         vec![],
-        vec![
-            root.clone(),
-            PartitionRef {
-                disk: "another".into(),
-                number: 2,
-            },
-        ],
+        vec![mounted_root(), held_by("dm-0")],
+    );
+    assert!(matches!(check(&scan), Err(Rejection::Root)));
+    host_scan(&mut scan, &this_disk, vec![], vec![]);
+    assert!(matches!(check(&scan), Err(Rejection::Root)));
+
+    // No chain, several leaves, or a chain for another partition.
+    host_scan(&mut scan, &this_disk, vec![], vec![mounted_root()]);
+    if let Source::Host { root, .. } = &mut scan.source {
+        *root = None;
+    }
+    assert!(matches!(check(&scan), Err(Rejection::Root)));
+    host_scan(&mut scan, &this_disk, vec![], vec![mounted_root()]);
+    if let Source::Host { running_system, .. } = &mut scan.source {
+        running_system.push(PartitionRef {
+            disk: "another".into(),
+            number: 2,
+        });
+    }
+    assert!(matches!(check(&scan), Err(Rejection::Root)));
+    host_scan(&mut scan, &this_disk, vec![], vec![mounted_root()]);
+    if let Source::Host { root: Some(r), .. } = &mut scan.source {
+        r.partition.number = 3;
+    }
+    assert!(matches!(check(&scan), Err(Rejection::Root)));
+
+    // Only ext4, XFS and btrfs at `/`.
+    host_scan(&mut scan, &this_disk, vec![], vec![mounted_root()]);
+    if let Source::Host { root: Some(r), .. } = &mut scan.source {
+        r.fstype = "zfs".into();
+    }
+    assert!(matches!(check(&scan), Err(Rejection::Root)));
+}
+
+#[test]
+fn accepts_a_luks_root_on_this_disk_only_when_the_scan_agrees() {
+    let bytes = image_with_host(512, Filesystem::Luks);
+    let (k, mut scan, selection) = inputs(&bytes, 512);
+    let check = |s: &Scan| validate(&mut Cursor::new(&bytes), &k, s, &selection);
+    let this_disk = k.device.to_string();
+
+    host_scan(
+        &mut scan,
+        &this_disk,
+        vec![luks("dm-0")],
+        vec![held_by("dm-0")],
+    );
+    check(&scan).unwrap();
+    // The scan must show the same mapping holding the LUKS partition, and
+    // nothing else on it.
+    for usage in [
+        vec![held_by("dm-1")],
+        vec![held_by("dm-0"), held_by("dm-1")],
+        vec![held_by("dm-0"), mounted_root()],
+        vec![],
     ] {
-        scan.source = Source::Host { running_system };
+        host_scan(&mut scan, &this_disk, vec![luks("dm-0")], usage);
         assert!(matches!(check(&scan), Err(Rejection::Root)));
     }
-    scan.source = Source::Host {
-        running_system: vec![root],
-    };
-    check(&scan).unwrap();
-    scan.disks[0].partitions[3].in_use.push(Usage::HeldBy {
-        device: "dm-0".into(),
-    });
+    // LVM on LUKS, LUKS on LUKS, or a mapping that is not LUKS.
+    for layers in [
+        vec![
+            luks("dm-0"),
+            Layer::Other {
+                device: "dm-1".into(),
+            },
+        ],
+        vec![luks("dm-0"), luks("dm-1")],
+        vec![Layer::Other {
+            device: "dm-0".into(),
+        }],
+    ] {
+        host_scan(&mut scan, &this_disk, layers, vec![held_by("dm-0")]);
+        assert!(matches!(check(&scan), Err(Rejection::Root)));
+    }
+}
+
+#[test]
+fn a_luks_partition_is_not_a_direct_root() {
+    // The probe says LUKS, so a scan claiming `/` is mounted from it directly
+    // disagrees with the disk.
+    let bytes = image_with_host(512, Filesystem::Luks);
+    let (k, mut scan, selection) = inputs(&bytes, 512);
+    host_scan(
+        &mut scan,
+        &k.device.to_string(),
+        vec![],
+        vec![mounted_root()],
+    );
+    let result = validate(&mut Cursor::new(&bytes), &k, &scan, &selection);
+    assert!(matches!(result, Err(Rejection::Root)));
+}
+
+#[test]
+fn accepts_a_root_on_another_disk_from_its_chain_alone() {
+    // Omarchy on a second drive: the guest's disk holds none of the host's
+    // root, and its scan need not include the other disk.
+    let bytes = image(512);
+    let (k, mut scan, selection) = inputs(&bytes, 512);
+    let check = |s: &Scan| validate(&mut Cursor::new(&bytes), &k, s, &selection);
+    for layers in [vec![], vec![luks("dm-0")]] {
+        host_scan(&mut scan, "8:0", layers, vec![]);
+        if let Source::Host {
+            running_system,
+            root: Some(r),
+        } = &mut scan.source
+        {
+            running_system[0].disk = "/dev/sda".into();
+            r.partition.disk = "/dev/sda".into();
+            r.partition.number = 2;
+            running_system[0].number = 2;
+        }
+        check(&scan).unwrap();
+    }
+    // The chain's shape is still checked there.
+    host_scan(&mut scan, "8:0", vec![luks("dm-0"), luks("dm-1")], vec![]);
+    assert!(matches!(check(&scan), Err(Rejection::Root)));
+    // A disk number equal to this disk's but a scan naming another path is
+    // a contradiction, not another disk.
+    host_scan(
+        &mut scan,
+        &k.device.to_string(),
+        vec![],
+        vec![mounted_root()],
+    );
+    if let Source::Host {
+        running_system,
+        root: Some(r),
+    } = &mut scan.source
+    {
+        running_system[0].disk = "/dev/sda".into();
+        r.partition.disk = "/dev/sda".into();
+    }
     assert!(matches!(check(&scan), Err(Rejection::Root)));
 }
 

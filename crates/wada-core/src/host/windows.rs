@@ -103,6 +103,7 @@ pub fn scan() -> io::Result<Scan> {
         disks: disks.into_iter().map(|(_, disk)| disk).collect(),
         source: Source::Host {
             running_system: running_system.into_iter().collect(),
+            root: None,
         },
     })
 }

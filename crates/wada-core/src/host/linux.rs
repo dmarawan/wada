@@ -9,19 +9,22 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::gpt::COMMON_SECTOR_SIZES;
-use crate::scan::{DiskScan, PartitionRef, Scan, Source, Usage, scan_disk};
+use crate::scan::{DiskScan, Layer, PartitionRef, RootStack, Scan, Source, Usage, scan_disk};
 
 /// Scans every physical disk, read-only, and finds the partitions the running
 /// Linux is mounted from.
 pub fn scan() -> io::Result<Scan> {
     let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
     let disks = scan_disks(&parse_mountinfo(&mountinfo))?;
-    let running_system = root_partitions(Path::new("/sys"), &mountinfo, |path| {
-        fs::metadata(path).ok().and_then(|meta| block_devnum(&meta))
-    });
+    let devnum_of = |path: &Path| fs::metadata(path).ok().and_then(|meta| block_devnum(&meta));
+    let running_system = root_partitions(Path::new("/sys"), &mountinfo, devnum_of);
+    let root = root_stack(Path::new("/sys"), &mountinfo, devnum_of);
     Ok(Scan {
         disks,
-        source: Source::Host { running_system },
+        source: Source::Host {
+            running_system,
+            root,
+        },
     })
 }
 
@@ -42,21 +45,7 @@ pub fn root_partitions(
     mountinfo: &str,
     devnum_of: impl Fn(&Path) -> Option<String>,
 ) -> Vec<PartitionRef> {
-    let Some(root) = root_mount(mountinfo) else {
-        return Vec::new();
-    };
-    // Btrfs (and other filesystems that can span devices) report an
-    // anonymous device with major 0 that sysfs does not know. The mount
-    // source names the real device instead.
-    let devnum = if root.devnum.starts_with("0:") {
-        match devnum_of(Path::new(&root.source)) {
-            Some(devnum) => devnum,
-            None => return Vec::new(),
-        }
-    } else {
-        root.devnum
-    };
-    let Ok(node) = sys.join("dev/block").join(&devnum).canonicalize() else {
+    let Some((node, root)) = root_node(sys, mountinfo, devnum_of) else {
         return Vec::new();
     };
 
@@ -75,6 +64,95 @@ pub fn root_partitions(
     found.sort_by(|a, b| (&a.disk, a.number).cmp(&(&b.disk, b.number)));
     found.dedup();
     found
+}
+
+/// The sysfs node of the device mounted at `/`, and the mount itself.
+/// Btrfs (and other filesystems that can span devices) report an anonymous
+/// device with major 0 that sysfs does not know; the mount source names the
+/// real device instead.
+fn root_node(
+    sys: &Path,
+    mountinfo: &str,
+    devnum_of: impl Fn(&Path) -> Option<String>,
+) -> Option<(PathBuf, RootMount)> {
+    let root = root_mount(mountinfo)?;
+    let devnum = if root.devnum.starts_with("0:") {
+        devnum_of(Path::new(&root.source))?
+    } else {
+        root.devnum.clone()
+    };
+    let node = sys.join("dev/block").join(devnum).canonicalize().ok()?;
+    Some((node, root))
+}
+
+/// How `/` sits on its partition, followed link by link through sysfs:
+/// every device must have exactly one slave, and every device below the top
+/// exactly one holder, the device above it. Anything that branches (LVM over
+/// several partitions, a second mapping on the same partition, a btrfs
+/// filesystem with several devices) or does not end at a partition of a
+/// plain disk gives `None`. The firewall decides which chains it accepts.
+pub fn root_stack(
+    sys: &Path,
+    mountinfo: &str,
+    devnum_of: impl Fn(&Path) -> Option<String>,
+) -> Option<RootStack> {
+    let (mut node, root) = root_node(sys, mountinfo, devnum_of)?;
+    if root.fstype == "btrfs"
+        && let Some(members) = btrfs_members(sys, &node)
+        && members != [node.clone()]
+    {
+        return None;
+    }
+    let mut layers = Vec::new();
+    let mut above: Option<String> = None;
+    for _ in 0..=MAX_STACK_DEPTH {
+        let name = node.file_name()?.to_string_lossy().into_owned();
+        // The device above must be this one's only holder.
+        let holders: Vec<String> = fs::read_dir(node.join("holders"))
+            .ok()?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()
+            .ok()?;
+        if holders != above.iter().cloned().collect::<Vec<_>>() {
+            return None;
+        }
+        if let Some(number) = read_trimmed(&node.join("partition")).and_then(|n| n.parse().ok()) {
+            let disk = node.parent()?;
+            if has_slaves(disk) {
+                return None;
+            }
+            layers.reverse();
+            return Some(RootStack {
+                partition: PartitionRef {
+                    disk: format!("/dev/{}", disk.file_name()?.to_string_lossy()),
+                    number,
+                },
+                disk_device: read_trimmed(&disk.join("dev"))?,
+                layers,
+                fstype: root.fstype,
+            });
+        }
+        let slaves: Vec<PathBuf> = fs::read_dir(node.join("slaves"))
+            .ok()?
+            .map(|e| e.ok().and_then(|e| e.path().canonicalize().ok()))
+            .collect::<Option<_>>()?;
+        let [slave] = slaves.as_slice() else {
+            return None;
+        };
+        let luks = read_trimmed(&node.join("dm/uuid")).is_some_and(|u| u.starts_with("CRYPT-LUKS"));
+        layers.push(if luks {
+            Layer::Luks {
+                device: name.clone(),
+            }
+        } else {
+            Layer::Other {
+                device: name.clone(),
+            }
+        });
+        above = Some(name);
+        node = slave.clone();
+    }
+    None
 }
 
 /// Collects the partitions `node` is built on, following `slaves` down.
@@ -477,7 +555,7 @@ mod tests {
         /// Makes the device directory `rel` and links `dev/block/<devnum>` to it.
         fn node(&self, rel: &str, devnum: &str) -> String {
             let path = self.root().join(rel);
-            fs::create_dir_all(&path).unwrap();
+            fs::create_dir_all(path.join("holders")).unwrap();
             fs::write(path.join("dev"), format!("{devnum}\n")).unwrap();
             self.link("dev/block", rel, devnum);
             rel.to_owned()
@@ -517,9 +595,33 @@ mod tests {
             rel
         }
 
+        /// Links `slave` under `node`'s `slaves`, and `node` under the
+        /// slave's `holders`, as the kernel does.
         fn add_slave(&self, node: &str, slave: &str) {
             let name = slave.rsplit('/').next().unwrap();
             self.link(&format!("{node}/slaves"), slave, name);
+            let holder = node.rsplit('/').next().unwrap();
+            self.link(&format!("{slave}/holders"), node, holder);
+        }
+
+        /// Marks a device-mapper device with `uuid`, as dm/uuid shows it.
+        fn dm_uuid(&self, node: &str, uuid: &str) {
+            let dir = self.root().join(node).join("dm");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("uuid"), format!("{uuid}\n")).unwrap();
+        }
+
+        /// How `/` sits on its partition when it is mounted from `devnum`.
+        fn stack_on(&self, devnum: &str, fstype: &str, source: &str) -> Option<RootStack> {
+            let mountinfo = format!("22 1 {devnum} / / rw - {fstype} {source} rw\n");
+            root_stack(self.root(), &mountinfo, |path| {
+                let devnum = match path.to_str()? {
+                    "/dev/nvme0n1p2" => "259:2",
+                    "/dev/mapper/cryptroot" => "254:0",
+                    _ => return None,
+                };
+                Some(devnum.to_owned())
+            })
         }
 
         /// The partitions under `/` when it is mounted from `devnum`.
@@ -703,6 +805,111 @@ mod tests {
             sys.root_on("0:31", "btrfs", "/dev/sda2"),
             parts(&[("/dev/sda", 2), ("/dev/sdb", 2)])
         );
+    }
+
+    const LUKS_UUID: &str = "CRYPT-LUKS2-0123456789abcdef0123456789abcdef-cryptroot";
+
+    fn stack(disk_device: &str, number: u32, layers: Vec<Layer>, fstype: &str) -> RootStack {
+        RootStack {
+            partition: PartitionRef {
+                disk: "/dev/nvme0n1".into(),
+                number,
+            },
+            disk_device: disk_device.into(),
+            layers,
+            fstype: fstype.into(),
+        }
+    }
+
+    #[test]
+    fn follows_a_plain_root_and_a_single_luks_mapping() {
+        let sys = FakeSys::new();
+        let (_, p3) = nvme(&sys);
+        assert_eq!(
+            sys.stack_on("259:2", "ext4", "/dev/nvme0n1p2"),
+            Some(stack("259:0", 2, vec![], "ext4"))
+        );
+        let crypt = sys.stacked("dm-0", "254:0", &[&p3]);
+        sys.dm_uuid(&crypt, LUKS_UUID);
+        // btrfs reports an anonymous device; the mount source leads to dm-0.
+        assert_eq!(
+            sys.stack_on("0:31", "btrfs", "/dev/mapper/cryptroot"),
+            Some(stack(
+                "259:0",
+                3,
+                vec![Layer::Luks {
+                    device: "dm-0".into()
+                }],
+                "btrfs"
+            ))
+        );
+    }
+
+    #[test]
+    fn names_a_mapping_that_is_not_luks_as_other() {
+        let sys = FakeSys::new();
+        let (p2, _) = nvme(&sys);
+        let linear = sys.stacked("dm-0", "254:0", &[&p2]);
+        sys.dm_uuid(&linear, "LVM-abc");
+        assert_eq!(
+            sys.stack_on("254:0", "xfs", "/dev/mapper/vg-root"),
+            Some(stack(
+                "259:0",
+                2,
+                vec![Layer::Other {
+                    device: "dm-0".into()
+                }],
+                "xfs"
+            ))
+        );
+    }
+
+    #[test]
+    fn gives_up_on_any_branch_in_the_chain() {
+        // LVM on LUKS with root and swap volumes: dm-0 has two holders.
+        let sys = FakeSys::new();
+        let (_, p3) = nvme(&sys);
+        let crypt = sys.stacked("dm-0", "254:0", &[&p3]);
+        sys.dm_uuid(&crypt, LUKS_UUID);
+        sys.stacked("dm-1", "254:1", &[&crypt]);
+        sys.stacked("dm-2", "254:2", &[&crypt]);
+        assert_eq!(sys.stack_on("254:1", "ext4", "/dev/mapper/vg-root"), None);
+
+        // A second mapping of the same partition.
+        let sys = FakeSys::new();
+        let (p2, _) = nvme(&sys);
+        let crypt = sys.stacked("dm-0", "254:0", &[&p2]);
+        sys.dm_uuid(&crypt, LUKS_UUID);
+        sys.stacked("dm-1", "254:1", &[&p2]);
+        assert_eq!(sys.stack_on("254:0", "ext4", "/dev/mapper/cryptroot"), None);
+
+        // Something built on a plain root partition.
+        let sys = FakeSys::new();
+        let (p2, _) = nvme(&sys);
+        sys.stacked("dm-0", "254:0", &[&p2]);
+        assert_eq!(sys.stack_on("259:2", "ext4", "/dev/nvme0n1p2"), None);
+
+        // LVM over two disks, and RAID 1.
+        let sys = FakeSys::new();
+        let [sda, sdb] = two_disks(&sys);
+        sys.stacked("dm-0", "254:0", &[&sdb[0], &sda[1]]);
+        sys.stacked("md127", "9:127", &[&sda[0], &sdb[0]]);
+        assert_eq!(sys.stack_on("254:0", "ext4", "/dev/mapper/vg-root"), None);
+        assert_eq!(sys.stack_on("9:127", "ext4", "/dev/md127"), None);
+    }
+
+    #[test]
+    fn gives_up_on_a_multi_device_btrfs() {
+        let sys = FakeSys::new();
+        let (p2, p3) = nvme(&sys);
+        let fsid = "fs/btrfs/0d3a6c5e-0000-4000-8000-000000000000/devices";
+        sys.link(fsid, &p2, "nvme0n1p2");
+        assert_eq!(
+            sys.stack_on("0:31", "btrfs", "/dev/nvme0n1p2"),
+            Some(stack("259:0", 2, vec![], "btrfs"))
+        );
+        sys.link(fsid, &p3, "nvme0n1p3");
+        assert_eq!(sys.stack_on("0:31", "btrfs", "/dev/nvme0n1p2"), None);
     }
 
     #[test]
