@@ -1,0 +1,16 @@
+[package]
+name = "wada-service"
+description = "Linux partition firewall supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wada-core.workspace = true
+anyhow.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile = "3"

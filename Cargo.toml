@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wada-core", "crates/wada-cli"]
+members = ["crates/wada-core", "crates/wada-cli", "crates/wada-service"]
 
 [workspace.package]
 version = "0.1.0"

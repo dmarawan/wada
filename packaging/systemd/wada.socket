@@ -1,0 +1,12 @@
+[Unit]
+Description=Wada local firewall requests
+
+[Socket]
+ListenStream=/run/wada.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=wada
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

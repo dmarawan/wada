@@ -1,0 +1,13 @@
+# After dm cookie processing, before dm-disk, persistent-storage, mdadm,
+# kpartx and pvscan. Select real inputs only via Wada's durable 08- rules.
+SUBSYSTEM!="block", GOTO="wada_end"
+ACTION=="remove", GOTO="wada_end"
+KERNEL=="dm-*", ATTR{dm/uuid}=="WADA-?*", ENV{WADA_SYNTHETIC}="1"
+KERNEL=="loop*", ATTR{loop/backing_file}=="/var/lib/wada/private/*", ENV{WADA_SYNTHETIC}="1"
+ENV{WADA_SYNTHETIC}=="1", OWNER:="root", GROUP:="root", MODE:="0600", SYMLINK:="", TAG-="uaccess"
+ENV{WADA_GUEST}!="?*", ENV{WADA_SYNTHETIC}!="1", GOTO="wada_end"
+ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0", ENV{SYSTEMD_READY}="0"
+ENV{DM_NOSCAN}="1", ENV{DM_UDEV_DISABLE_DISK_RULES_FLAG}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1"
+ENV{UDEV_DISABLE_PERSISTENT_STORAGE_RULES_FLAG}="1", ENV{UDEV_DISABLE_PERSISTENT_STORAGE_BLKID_FLAG}="1"
+ENV{ID_FS_TYPE}="", ENV{ID_FS_USAGE}="", ENV{SYSTEMD_WANTS}=""
+LABEL="wada_end"

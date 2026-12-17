@@ -1,0 +1,430 @@
+//! Linux x86-64 boot backend. The supervisor owns disk admission, exclusive
+//! claims and final revalidation. No disk path or arbitrary command-line
+//! fragments cross this boundary. There is deliberately no CLI entry point.
+
+mod ovmf;
+#[cfg(test)]
+mod tests;
+
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::Duration;
+
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::firewall::private::{PrivateDir, PrivateFile};
+use crate::gpt::strict::Geometry;
+use crate::guid::Guid;
+
+const QEMU: &str = "/usr/bin/qemu-system-x86_64";
+const SWTPM: &str = "/usr/bin/swtpm";
+const TEMPLATE: &str = "/usr/share/OVMF/OVMF_VARS_4M.fd";
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("the VM backend refuses root and setuid callers")]
+    Privileged,
+    #[error("unsupported VM resources, disk geometry or private ESP bounds")]
+    Configuration,
+    #[error("expected a read/write direct I/O descriptor for the approved disk")]
+    Descriptor,
+    #[error("expected a new private VM state directory")]
+    State,
+    #[error("expected a blank OVMF 4M variable template")]
+    Firmware,
+    #[error("QEMU reported unexpected disk settings")]
+    DiskGraph,
+    #[error("unexpected QMP response or VM state")]
+    Monitor,
+    #[error("swtpm exited unexpectedly")]
+    Tpm,
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+/// T7's private ESP, in the guest's logical blocks.
+#[derive(Debug, Clone, Copy)]
+pub struct BootTarget {
+    pub slot: u32,
+    pub first_lba: u64,
+    pub blocks: u64,
+    pub guid: Guid,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Config {
+    pub memory_mib: u32,
+    pub vcpus: u8,
+    pub geometry: Geometry,
+    pub esp: BootTarget,
+}
+
+#[derive(Clone, Copy)]
+enum Backend {
+    Kvm,
+    // No software fallback or regular-file backend in the installed code.
+    #[cfg(test)]
+    Fixture,
+}
+
+impl Backend {
+    fn driver(self) -> &'static str {
+        match self {
+            Backend::Kvm => "host_device",
+            #[cfg(test)]
+            Backend::Fixture => "file",
+        }
+    }
+}
+
+fn check_uid(real: u32, effective: u32, saved: u32) -> Result<(), Error> {
+    if effective == 0 || real != effective || saved != effective {
+        return Err(Error::Privileged);
+    }
+    Ok(())
+}
+
+fn unprivileged() -> Result<(), Error> {
+    let (mut real, mut effective, mut saved) = (0, 0, 0);
+    // SAFETY: all three pointers are valid output parameters.
+    if unsafe { libc::getresuid(&mut real, &mut effective, &mut saved) } != 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    check_uid(real, effective, saved)
+}
+
+impl Config {
+    fn validate(self) -> Result<(), Error> {
+        let Self {
+            geometry: g, esp, ..
+        } = self;
+        g.validate().map_err(|_| Error::Configuration)?;
+        let reservation = (1 << 20) / g.logical;
+        let blocks = g.bytes / g.logical;
+        if !(512..=262144).contains(&self.memory_mib)
+            || !(1..=64).contains(&self.vcpus)
+            || !(1..=128).contains(&esp.slot)
+            || esp.guid.is_zero()
+            || esp.blocks == 0
+            || esp.first_lba < reservation
+            || esp
+                .first_lba
+                .checked_add(esp.blocks)
+                .and_then(|end| end.checked_add(reservation))
+                .is_none_or(|end| end > blocks)
+            || !esp.first_lba.is_multiple_of(g.physical / g.logical)
+            || !esp.blocks.is_multiple_of(g.physical / g.logical)
+        {
+            return Err(Error::Configuration);
+        }
+        Ok(())
+    }
+
+    fn check_disk(self, disk: &File, backend: Backend) -> Result<(), Error> {
+        self.validate()?;
+        let meta = disk.metadata()?;
+        let kind = match backend {
+            Backend::Kvm => meta.file_type().is_block_device(),
+            #[cfg(test)]
+            Backend::Fixture => meta.is_file() && meta.len() == self.geometry.bytes,
+        };
+        // SAFETY: F_GETFL only queries the live descriptor's status flags.
+        let flags = unsafe { libc::fcntl(disk.as_raw_fd(), libc::F_GETFL) };
+        if !kind
+            || disk.as_raw_fd() < 3
+            || flags < 0
+            || flags & (libc::O_ACCMODE | libc::O_DIRECT | libc::O_APPEND)
+                != libc::O_RDWR | libc::O_DIRECT
+        {
+            return Err(Error::Descriptor);
+        }
+        Ok(())
+    }
+
+    fn check_graph(self, nodes: &Value, backend: Backend) -> Result<(), Error> {
+        let nodes = nodes.as_array().ok_or(Error::DiskGraph)?;
+        for (name, driver) in [("disk", "raw"), ("source", backend.driver())] {
+            let node = nodes
+                .iter()
+                .find(|n| n["node-name"] == name)
+                .ok_or(Error::DiskGraph)?;
+            if node["drv"] != driver
+                || node["ro"] != false
+                || node["file"] != "/dev/fdset/1"
+                || node["image"]["virtual-size"] != self.geometry.bytes
+                || node["backing_file_depth"] != 0
+                || node["cache"]["direct"] != true
+                || node["cache"]["no-flush"] != false
+                || node["cache"]["writeback"] != true
+            {
+                return Err(Error::DiskGraph);
+            }
+        }
+        Ok(())
+    }
+
+    fn arguments(self, backend: Backend, disk: RawFd, tpm: RawFd) -> Vec<String> {
+        let driver = backend.driver();
+        let (accel, cpu) = match backend {
+            Backend::Kvm => ("kvm", "host"),
+            #[cfg(test)]
+            Backend::Fixture => ("tcg", "max"),
+        };
+        // Keep cache=none semantics through both nodes. A raw node prevents
+        // the guest's first bytes from selecting a format or backing chain.
+        let policy = "read-only=off,auto-read-only=off,cache.direct=on,cache.no-flush=off,discard=ignore,detect-zeroes=off";
+        let args = [
+            "-nodefaults",
+            "-no-user-config",
+            "-S",
+            "-qmp",
+            "stdio",
+            "-machine",
+            "q35",
+            "-accel",
+            accel,
+            "-cpu",
+            cpu,
+            "-m",
+            &self.memory_mib.to_string(),
+            "-smp",
+            &self.vcpus.to_string(),
+            "-drive",
+            "if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "-drive",
+            "if=pflash,unit=1,format=raw,file=vars.fd",
+            "-chardev",
+            &format!("socket,id=tpm,fd={tpm}"),
+            "-tpmdev",
+            "emulator,id=tpm0,chardev=tpm",
+            "-device",
+            "tpm-crb,tpmdev=tpm0",
+            "-add-fd",
+            &format!("fd={disk},set=1"),
+            "-blockdev",
+            &format!("driver={driver},node-name=source,filename=/dev/fdset/1,aio=native,{policy}"),
+            "-blockdev",
+            &format!("driver=raw,node-name=disk,file=source,{policy}"),
+            "-device",
+            &format!(
+                "virtio-blk-pci,drive=disk,logical_block_size={},physical_block_size={},write-cache=on,discard=off,write-zeroes=off,werror=stop,rerror=report",
+                self.geometry.logical, self.geometry.physical
+            ),
+            "-netdev",
+            "user,id=net,restrict=on",
+            "-device",
+            "virtio-net-pci,netdev=net,romfile=",
+            "-device",
+            "virtio-vga",
+            "-vnc",
+            "unix:display.sock",
+        ];
+        args.into_iter().map(str::to_owned).collect()
+    }
+
+    /// Provision a new private VM in an empty directory and start it paused.
+    /// Only the unprivileged supervisor may call this after confirmation,
+    /// with a duplicate of a claimed firewall descriptor. The caller retains
+    /// the claim. Restart/recovery of guest-modified state belongs to T32.
+    pub fn start_paused(self, dir: &PrivateDir, disk: &File) -> Result<Vm, Error> {
+        self.start(dir, disk, Backend::Kvm)
+    }
+
+    fn start(self, dir: &PrivateDir, disk: &File, backend: Backend) -> Result<Vm, Error> {
+        unprivileged()?;
+        self.check_disk(disk, backend)?;
+        // Pin the same directory as PrivateDir for the children's cwd. Paths
+        // inside QEMU and swtpm are constants, even if the directory is renamed.
+        let cwd = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir.path())?;
+        let meta = cwd.metadata()?;
+        let identity = dir.identity()?;
+        if (meta.dev(), meta.ino()) != (identity.device, identity.inode)
+            || meta.mode() & 0o077 != 0
+            || fs::read_dir(dir.path())?.next().is_some()
+        {
+            return Err(Error::State);
+        }
+        let mut template = fs::read(TEMPLATE)?;
+        ovmf::seed(&mut template, self.esp)?;
+        let vars = dir.create_writable("vars.fd", &template)?;
+        self.spawn(cwd, vars, disk, backend)
+    }
+
+    fn spawn(
+        self,
+        cwd: File,
+        vars: PrivateFile,
+        disk: &File,
+        backend: Backend,
+    ) -> Result<Vm, Error> {
+        // A connected socketpair has no discoverable name and no window in
+        // which another process can connect before QEMU.
+        let (control, emulator) = UnixStream::pair()?;
+        let fd = emulator.as_raw_fd();
+        let mut swtpm = Command::new(SWTPM);
+        swtpm
+            .args([
+                "socket",
+                "--tpm2",
+                "--terminate",
+                "--ctrl",
+                &format!("type=unixio,clientfd={fd}"),
+                "--tpmstate",
+                "dir=.,mode=0600",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
+        let tpm = ChildGuard::spawn(swtpm, &cwd, [fd])?;
+        drop(emulator);
+
+        let (monitor, guest) = UnixStream::pair()?;
+        monitor.set_read_timeout(Some(TIMEOUT))?;
+        monitor.set_write_timeout(Some(TIMEOUT))?;
+        let (disk_fd, tpm_fd) = (disk.as_raw_fd(), control.as_raw_fd());
+        let mut command = Command::new(QEMU);
+        command
+            .args(self.arguments(backend, disk_fd, tpm_fd))
+            .stdin(OwnedFd::from(guest.try_clone()?))
+            .stdout(OwnedFd::from(guest));
+        #[cfg(test)]
+        if matches!(backend, Backend::Fixture) {
+            command.args(["-debugcon", "file:proof"]);
+        }
+        let qemu = ChildGuard::spawn(command, &cwd, [disk_fd, tpm_fd])?;
+        drop(control);
+        let mut vm = Vm {
+            qemu,
+            tpm,
+            monitor: BufReader::new(monitor),
+            cwd,
+            vars,
+            paused: true,
+        };
+        if vm.message()?.get("QMP").is_none() {
+            return Err(Error::Monitor);
+        }
+        vm.execute("qmp_capabilities")?;
+        if vm.execute("query-status")?["running"] != false {
+            return Err(Error::Monitor);
+        }
+        self.check_graph(&vm.execute("query-named-block-nodes")?, backend)?;
+        Ok(vm)
+    }
+}
+
+struct ChildGuard(Child);
+
+impl ChildGuard {
+    fn spawn<const N: usize>(
+        mut command: Command,
+        cwd: &File,
+        keep: [RawFd; N],
+    ) -> Result<Self, Error> {
+        let dir = cwd.as_raw_fd();
+        if keep.iter().any(|&fd| fd < 3) {
+            return Err(Error::Descriptor);
+        }
+        command.env_clear();
+        // SAFETY: only async-signal-safe calls and raw Linux syscalls after
+        // fork. The source fds stay alive through spawn. Change CLOEXEC only
+        // in the child, never in the supervisor or its other threads.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(dir) != 0
+                    || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(
+                        libc::SYS_close_range,
+                        3u32,
+                        u32::MAX,
+                        libc::CLOSE_RANGE_CLOEXEC,
+                    ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                for fd in keep {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(Self(command.spawn()?))
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        // Failed startup or lost supervision is not a clean guest shutdown.
+        // Always reap both owned children, never signal by name or PID file.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub struct Vm {
+    qemu: ChildGuard,
+    tpm: ChildGuard,
+    monitor: BufReader<UnixStream>,
+    cwd: File,
+    vars: PrivateFile,
+    paused: bool,
+}
+
+impl Vm {
+    fn message(&mut self) -> Result<Value, Error> {
+        let mut line = String::new();
+        self.monitor.read_line(&mut line)?;
+        serde_json::from_str(&line).map_err(|_| Error::Monitor)
+    }
+
+    fn execute(&mut self, command: &'static str) -> Result<Value, Error> {
+        writeln!(self.monitor.get_mut(), "{{\"execute\":\"{command}\"}}")?;
+        loop {
+            let mut message = self.message()?;
+            if message.get("return").is_some() {
+                return Ok(message["return"].take());
+            }
+            if message.get("event").is_none() || message["event"] == "BLOCK_IO_ERROR" {
+                return Err(Error::Monitor);
+            }
+        }
+    }
+
+    /// Release the initially parked CPUs once, after the supervisor's final checks.
+    pub fn resume(&mut self) -> Result<(), Error> {
+        if !self.paused {
+            return Err(Error::Monitor);
+        }
+        self.paused = false;
+        self.execute("cont")?;
+        Ok(())
+    }
+
+    /// Wait for both processes to exit on guest power-off. An abandoned Vm
+    /// kills its own children and must be treated as an interrupted session.
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, Error> {
+        let Some(status) = self.qemu.0.try_wait()? else {
+            return Ok(None);
+        };
+        let Some(tpm_status) = self.tpm.0.try_wait()? else {
+            return Ok(None);
+        };
+        if !tpm_status.success() {
+            return Err(Error::Tpm);
+        }
+        self.vars.file().sync_all()?;
+        self.cwd.sync_all()?;
+        Ok(Some(status))
+    }
+}

@@ -1,5 +1,7 @@
 //! The `wada` command.
 
+mod prepare;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -19,6 +21,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Plan Windows VM preparation. Apply or undo only after confirmation.
+    Prepare(prepare::Options),
     /// Check whether the other OS can be booted as a VM here. Only reads; changes nothing.
     Doctor {
         /// Scan this disk image instead of the computer's disks. Repeatable.
@@ -42,6 +46,10 @@ fn main() -> ExitCode {
 
 fn run() -> Result<ExitCode> {
     match Cli::parse().command {
+        Command::Prepare(options) => {
+            prepare::run(options)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Doctor { images, json } => {
             let scan = if images.is_empty() {
                 match host::scan_host() {

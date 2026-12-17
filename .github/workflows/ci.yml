@@ -61,6 +61,32 @@ jobs:
           test -x "$binary"
           sudo env WADA_DM_TESTS=1 "$binary" --nocapture
 
+  firewall-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install udev and disposable fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y udev udisks2 gdisk dosfstools dmsetup util-linux polkitd
+          sudo modprobe loop
+          sudo modprobe dm_mod
+          sudo systemctl start udisks2
+      - name: Verify guest and synthetic device policy
+        run: sudo env WADA_RULE_TESTS=1 bash scripts/test-firewall-rules.sh
+
+  qemu-ovmf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install the firmware and disposable EFI probe toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf swtpm mtools clang lld
+      - name: Boot the descriptor-backed image twice without privileges
+        run: cargo test --locked -p wada-core --lib host::qemu::tests::boot_ovmf -- --ignored --exact --nocapture
+
   # Builds BCD stores with Windows' own bcdboot on throwaway VHDX files (never
   # on a real disk), records the disks' IDs and bcdedit's and reg's views of
   # each store, and checks Wada's BCD reader against them. The uploaded stores
@@ -256,3 +282,15 @@ jobs:
           }
           Get-DiskImage -ImagePath (Join-Path $env:WADA_BCD_WORK 'gpt.vhdx') -ErrorAction SilentlyContinue | Format-List Attached
           exit 0
+
+  windows-prepare:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked -p wada-cli
+      - name: Stage signed virtio drivers and verify native undo
+        shell: powershell
+        env:
+          WADA_PREPARE_RUNNER: ${{ runner.environment }}
+        run: ./scripts/test-windows-prepare.ps1

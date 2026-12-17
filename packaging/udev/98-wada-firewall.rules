@@ -1,0 +1,7 @@
+# Reassert the final hints after the distribution's systemd/udisks rules.
+SUBSYSTEM!="block", GOTO="wada_final_end"
+ACTION=="remove", GOTO="wada_final_end"
+ENV{WADA_SYNTHETIC}=="1", TAG-="uaccess"
+ENV{WADA_GUEST}!="?*", ENV{WADA_SYNTHETIC}!="1", GOTO="wada_final_end"
+ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0", ENV{SYSTEMD_READY}="0", ENV{SYSTEMD_WANTS}=""
+LABEL="wada_final_end"

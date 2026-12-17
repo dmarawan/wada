@@ -1,0 +1,26 @@
+[Unit]
+Description=Wada partition firewall supervisor
+Requires=wada.socket
+After=systemd-udevd.service systemd-logind.service
+
+[Service]
+ExecStart=/usr/libexec/wada-service
+User=root
+Group=root
+UMask=0077
+StateDirectory=wada/registry wada/private
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/udev/rules.d
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+# Inspect open fds in other processes, send udev change events and read
+# the enrolled source. This phase cannot configure loop or dm devices.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_DAC_OVERRIDE

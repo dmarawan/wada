@@ -11,6 +11,8 @@ use crate::scan::{DiskScan, Scan, Source, scan_disk};
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod qemu;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(windows)]
