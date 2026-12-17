@@ -287,3 +287,59 @@ pub fn release(summary: &Summary, id: &str) -> Result<()> {
     sync_dir(Path::new(RULES))?;
     refresh(summary, id, false)
 }
+
+pub fn guarded(summary: &Summary, id: &str) -> Result<()> {
+    reject_automounts(summary)?;
+    check_users(summary)?;
+    ensure!(fs::read_to_string(path(id))? == summary.rules);
+    for p in summary.partitions.iter().filter(|p| p.writable) {
+        let props = properties(&p.device)?;
+        for key in [
+            "UDISKS_IGNORE=1",
+            "SYSTEMD_READY=0",
+            "DM_UDEV_DISABLE_OTHER_RULES_FLAG=1",
+            &format!("WADA_GUEST={id}"),
+        ] {
+            ensure!(props.lines().any(|s| s == key), "lost policy {key}");
+        }
+    }
+    Ok(())
+}
+
+pub fn synthetic(device: &str) -> Result<()> {
+    let props = properties(device)?;
+    for key in [
+        "WADA_SYNTHETIC=1",
+        "UDISKS_IGNORE=1",
+        "SYSTEMD_READY=0",
+        "DM_UDEV_DISABLE_OTHER_RULES_FLAG=1",
+    ] {
+        ensure!(
+            props.lines().any(|s| s == key),
+            "synthetic {device} missing {key}"
+        );
+    }
+    ensure!(
+        !props.lines().any(|s| s.starts_with("ID_FS_TYPE=")
+            || s.starts_with("DEVLINKS=") && s.contains("/dev/disk/")
+            || s.starts_with("TAGS=") && s.contains(":uaccess:")),
+        "synthetic alias or tag"
+    );
+    let name = Path::new("/sys/dev/block").join(device).canonicalize()?;
+    let node =
+        fs::symlink_metadata(Path::new("/dev").join(name.file_name().context("missing node")?))?;
+    ensure!(
+        node.file_type().is_block_device()
+            && node.uid() == 0
+            && node.gid() == 0
+            && node.mode() & 0o7777 == 0o600
+            && super::survey::dev(node.rdev()).to_string() == device,
+        "synthetic node ownership"
+    );
+    Ok(())
+}
+
+pub fn settle() -> Result<()> {
+    udev(&["settle", "--timeout=10"])?;
+    Ok(())
+}

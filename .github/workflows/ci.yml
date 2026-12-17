@@ -294,3 +294,61 @@ jobs:
         env:
           WADA_PREPARE_RUNNER: ${{ runner.environment }}
         run: ./scripts/test-windows-prepare.ps1
+
+  firewall-mapping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install fixture tools and Wada synthetic device rules on a fresh runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs dmsetup util-linux udev jq qemu-system-x86 swtpm ovmf clang lld mtools strace
+          sudo modprobe loop
+          sudo modprobe dm_mod
+          sudo mkdir -m 0700 /var/lib/wada /var/lib/wada/private /var/lib/wada/vms
+          sudo mkdir -p /var/lib/swtpm
+          sudo mkdir -m 0700 /var/lib/swtpm/wada
+          sudo install -Dm644 packaging/udev/*.rules -t /run/udev/rules.d
+          sudo udevadm control --reload
+      - name: Run only the claimed fixture and fault cases as root
+        run: |
+          set -eo pipefail
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin wada-vm
+          cargo build --locked -p wada-service --features claimed-fixture
+          sudo install -Dm755 target/debug/wada-service /usr/libexec/wada-service
+          binary=$(cargo test --locked -p wada-service --features claimed-fixture --no-run --message-format=json |
+            jq -r 'select(.target.name == "wada-service" and .executable != null) | .executable')
+          test -x "$binary"
+          test "$("$binary" --list | grep -c '^linux::mapping::tests::claimed_fixture: test$')" = 1
+          sudo env WADA_FIXTURE_WORKER=/usr/libexec/wada-service WADA_MAPPING_TESTS=1 "$binary" --ignored --exact linux::mapping::tests::claimed_fixture --nocapture
+
+      - name: Diagnose VM startup denials without changing host policy
+        if: failure()
+        run: |
+          sudo find /var/lib/wada/vms -maxdepth 2 -printf '%M %u:%g %p\n'
+          sudo journalctl -k --no-pager -g 'apparmor=.*swtpm|apparmor=.*wada|apparmor=.*qemu' --lines=20
+          sudo grep -nE 'swtpm|/var/lib/|@\{HOME\}|/tmp/' /etc/apparmor.d/*swtpm* || true
+
+  arch-ovmf:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the current Arch OVMF descriptors and template geometry
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mirror=https://geo.mirror.pkgbuild.com/extra/os/x86_64
+          curl -fsSL --retry 3 "$mirror/extra.db" -o extra.db
+          tar -xOf extra.db --wildcards 'edk2-ovmf-*/desc' > desc
+          package=$(awk '/^%FILENAME%$/{getline; print}' desc)
+          sha=$(awk '/^%SHA256SUM%$/{getline; print}' desc)
+          echo "$package"
+          curl -fsSL --retry 3 "$mirror/$package" -o package.zst
+          echo "$sha  package.zst" | sha256sum -c -
+          mkdir arch
+          tar --zstd -xf package.zst -C arch usr/share
+          echo "WADA_ARCH_ROOT=$RUNNER_TEMP/arch" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Discover Arch firmware and seed the packaged variable template
+        run: cargo test --locked -p wada-core --lib host::qemu::firmware::tests::arch_blank_template -- --exact

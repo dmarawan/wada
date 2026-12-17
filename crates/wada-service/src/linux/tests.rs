@@ -168,6 +168,12 @@ fn crash_after_each_durable_transition() -> Result<()> {
         Suppressed,
         PrimaryCreated,
         Staged,
+        Binding,
+        Inactive,
+        Claimed,
+        Verified,
+        Starting,
+        Paused,
         Releasing,
         Released,
     ];

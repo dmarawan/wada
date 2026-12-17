@@ -34,3 +34,7 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 anyhow.workspace = true
+
+[features]
+# Only the disposable CI service uses TCG with a claimed block device.
+claimed-fixture = []

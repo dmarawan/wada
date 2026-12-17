@@ -1,16 +1,19 @@
-# Linux firewall service (T29, for review)
+# Linux firewall service (T31, for review)
 
-The supervisor stops at `Staged`. It does not create a loop or dm mapping,
-launch a VM, or claim that a udev hint prevents manual mounts. A staged
-session holds a service lock, the read-only source and ESP descriptors, two
-verified metadata handles and an active automount policy. Call `stop` to
-release it. T30 must revalidate under real device claims and replace the
-planner's symbolic loop numbers with verified bindings before activation.
+After confirmation the supervisor stages private metadata, binds the pinned
+files with LOOP_CONFIGURE, loads an inactive dm table and claims the active
+output exclusively. A worker drops supplementary groups and changes to the
+dedicated unprivileged `wada-vm` account before starting swtpm and QEMU.
+The service checks the claimed file description with KCMP_FILE and repeats
+admission while QEMU is paused. This phase stops at `Paused`. Use `stop`
+for checked release. A failed activation, drift or unverified
+release leaves the disk guarded for recovery. Never remove a map by name
+alone. The kernel loop and dm modules must be available before start.
 
 ## Package layout
 
 Install as root on a systemd host with logind, polkit (including pkcheck),
-udevadm and the systemd client utilities. The group `wada` controls who can
+dmsetup, udevadm and the systemd client utilities. The group `wada` controls who can
 reach the socket. It grants no raw disk access. Only a local active user
 who also owns the enrollment may prepare it.
 
@@ -29,6 +32,17 @@ persistent guest rules are available during early boot, including the
 initramfs where applicable. Do not deploy for live guests until that ordering
 and the T30 claims have been qualified.
 
+Provision a locked system user `wada-vm` with KVM access via its primary
+group, no disk group, no login shell and no other processes. Install QEMU,
+OVMF, swtpm and a kernel with kcmp support. Build without the test-only
+`claimed-fixture` feature. The supervisor keeps the VM state parent
+`/var/lib/wada/vms` and the TPM state parent `/var/lib/swtpm/wada` root-only.
+Only each new 0700 leaf belongs to the worker. Ubuntu confines swtpm to
+designated paths. The separate TPM directory uses its standard owner-only
+rule without changing AppArmor. The worker receives pinned directories and
+the claimed disk after confirmation. Neither the caller nor an enrollment
+chooses the state paths.
+
 ## Enrollment and protocol
 
 Provision records out of band from administrator-verified boot records.
@@ -38,7 +52,7 @@ Its JSON fields are as follows.
 
 - `uid` is the numeric owner. `node` is one sysfs block basename. `wwid`
   must match the kernel's hardware identifier. This version requires a
-  direct Linux root on that disk and an unambiguous basic GPT installation.
+  supported direct or single-LUKS host root and an unambiguous basic GPT installation.
 - `gpt_sha256` is the lowercase SHA-256 over the logical PMBR block,
   primary header block, primary array, backup header block and backup
   array, in that order. Each array contains exactly the declared entries.
@@ -60,7 +74,7 @@ Every ID contains 32 lowercase hex digits. Unknown fields are refused.
 | prepare-plan | id (enrollment) | One-use session ID, digest, expiry, source and writable/omitted partition list |
 | confirm-start | id (session), digest (64 lowercase hex digits) | Fresh administrator prompt, resurvey and staging |
 | status | id (session) | Phase for the owner |
-| stop | id (session) | Cancel a pending plan or cleanly release staged resources |
+| stop | id (session) | Cancel a pending plan or cleanly release the verified mapping |
 
 Show the user the entire proposal and risk before returning its digest.
 Consent expires after 90 seconds of boot time including suspend. The

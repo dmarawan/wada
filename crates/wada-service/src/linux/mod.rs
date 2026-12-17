@@ -1,9 +1,11 @@
 mod auth;
+mod mapping;
 mod policy;
 mod registry;
 mod survey;
 #[cfg(test)]
 mod tests;
+mod worker;
 
 use std::collections::HashMap;
 use std::fs;
@@ -108,12 +110,12 @@ struct Staged {
     lock: Lock,
     primary: PrivateFile,
     backup: PrivateFile,
-    _survey: Survey,
+    survey: Survey,
 }
 
 struct Service {
     pending: HashMap<String, Pending>,
-    staged: HashMap<String, Staged>,
+    staged: HashMap<String, (Staged, mapping::Mapping, worker::Worker)>,
     private: PrivateDir,
 }
 
@@ -183,17 +185,43 @@ impl Service {
                     .create_read_only(&record.consent.backup, survey.plan.backup())?;
                 record.backup = Some(backup.identity().into());
                 lock.transition(&mut record, Phase::Staged)?;
-                self.staged.insert(
-                    id,
-                    Staged {
-                        record,
-                        lock,
-                        primary,
-                        backup,
-                        _survey: survey,
-                    },
-                );
-                Ok(json!({"phase":Phase::Staged}))
+                let mut stage = Staged {
+                    record,
+                    lock,
+                    primary,
+                    backup,
+                    survey,
+                };
+                let map = match mapping::Mapping::acquire(&mut stage) {
+                    Ok(map) => map,
+                    Err(e) => {
+                        stage.record.phase = Phase::Quarantined;
+                        stage.lock.save(&stage.record)?;
+                        return Err(e);
+                    }
+                };
+                let paused = (|| -> Result<_> {
+                    stage.lock.transition(&mut stage.record, Phase::Starting)?;
+                    let worker = worker::Worker::spawn(
+                        &stage.survey.layout,
+                        stage.survey.private,
+                        map.disk()?,
+                        &Path::new("/var/lib/wada/vms").join(&id),
+                    )?;
+                    map.revalidate(&stage)?;
+                    stage.lock.transition(&mut stage.record, Phase::Paused)?;
+                    Ok(worker)
+                })();
+                let worker = match paused {
+                    Ok(worker) => worker,
+                    Err(e) => {
+                        stage.record.phase = Phase::Quarantined;
+                        stage.lock.save(&stage.record)?;
+                        return Err(e);
+                    }
+                };
+                self.staged.insert(id, (stage, map, worker));
+                Ok(json!({"phase":Phase::Paused}))
             }
             Request::Status { id } => {
                 if let Some(p) = self.pending.get(&id) {
@@ -216,21 +244,33 @@ impl Service {
                     .staged
                     .get(&id)
                     .context("unknown session")?
+                    .0
                     .record
                     .consent
                     .caller;
                 ensure!(owner.uid == caller.uid && owner.session == caller.session);
+                let (mut stage, map, worker) = self.staged.remove(&id).context("session")?;
+                let release = (|| -> Result<()> {
+                    worker.close()?;
+                    map.revalidate(&stage)?;
+                    stage.lock.transition(&mut stage.record, Phase::Releasing)?;
+                    map.release()
+                })();
+                if let Err(error) = release {
+                    stage.record.phase = Phase::Quarantined;
+                    stage.lock.save(&stage.record)?;
+                    return Err(error);
+                }
                 let Staged {
                     mut record,
                     lock,
                     primary,
                     backup,
-                    _survey,
-                } = self.staged.remove(&id).context("session")?;
-                lock.transition(&mut record, Phase::Releasing)?;
+                    survey,
+                } = stage;
                 self.private.remove(backup)?;
                 self.private.remove(primary)?;
-                drop(_survey);
+                drop(survey);
                 policy::release(&record.consent.plan, &id)?;
                 lock.transition(&mut record, Phase::Released)?;
                 Ok(json!({"phase":Phase::Released}))
@@ -258,6 +298,13 @@ impl Service {
 }
 
 pub fn serve() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--vm-worker")) {
+        return worker::run();
+    }
+    ensure!(
+        !cfg!(feature = "claimed-fixture"),
+        "the fixture build cannot serve client requests"
+    );
     // SAFETY: geteuid has no preconditions.
     ensure!(
         unsafe { libc::geteuid() } == 0,

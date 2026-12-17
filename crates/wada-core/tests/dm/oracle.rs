@@ -235,3 +235,25 @@ impl Oracle {
         Ok(())
     }
 }
+
+// T31 supplies a bootable FAT image in place of the patterned private
+// file. Positions still come exclusively from the independent source GPT.
+#[allow(dead_code, reason = "used by the service's claimed-device fixture")]
+impl Oracle {
+    pub fn boot_layout(&self) -> (usize, usize, usize) {
+        (self.sector, self.source.len(), self.msr.start)
+    }
+    pub fn boot_image(&mut self, bytes: Vec<u8>) -> Result<()> {
+        ensure!(self.esp.len() == bytes.len());
+        self.private = bytes;
+        Ok(())
+    }
+    pub fn flushed_records(&mut self) {
+        let offset = self.private.len() - self.sector;
+        self.private[offset..].fill(0x61);
+        let a = self.msr.start + self.sector;
+        self.source[a..a + self.sector].fill(0x62);
+        let b = self.windows.start + 200 * MIB;
+        self.source[b..b + self.sector].fill(0x63);
+    }
+}

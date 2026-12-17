@@ -79,7 +79,10 @@ pub struct Summary {
 
 // Include the entire logical PMBR, both headers and both complete arrays.
 // Only use locations and lengths after strict::read has checked their bounds.
-fn fingerprint(source: &mut File, kernel: &KernelDisk) -> Result<String> {
+pub(super) fn fingerprint(
+    source: &mut (impl Read + io::Seek),
+    kernel: &KernelDisk,
+) -> Result<String> {
     let l = kernel.geometry.logical;
     let mut hash = Sha256::new();
     hash.update(gpt::read_at(source, 0, l as usize)?);
@@ -96,16 +99,15 @@ fn fingerprint(source: &mut File, kernel: &KernelDisk) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn dev(n: u64) -> Device {
+pub(super) fn dev(n: u64) -> Device {
     Device {
         major: libc::major(n),
         minor: libc::minor(n),
     }
 }
 
-fn scan(file: &mut File, kernel: &KernelDisk) -> Result<Scan> {
-    // Only read this enrolled disk. Require a direct host root on it for
-    // now, so no unknown second disk or mapper is assumed to be safe.
+fn scan(file: &mut File, kernel: &KernelDisk, claimed: Option<&str>) -> Result<Scan> {
+    // Only read this enrolled disk. T37 checks the host root separately.
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
     let devnum_of = |path: &Path| {
         let m = fs::metadata(path).ok()?;
@@ -138,9 +140,14 @@ fn scan(file: &mut File, kernel: &KernelDisk) -> Result<Scan> {
                 .extend(points.iter().map(|at| Usage::Mounted { at: at.clone() }));
         }
         for entry in fs::read_dir(sys.join("holders"))? {
-            p.in_use.push(Usage::HeldBy {
-                device: entry?.file_name().to_string_lossy().into_owned(),
-            });
+            let holder = entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid holder"))?;
+            if Some(holder.as_str()) == claimed {
+                continue;
+            }
+            p.in_use.push(Usage::HeldBy { device: holder });
         }
     }
     Ok(Scan {
@@ -155,12 +162,27 @@ fn scan(file: &mut File, kernel: &KernelDisk) -> Result<Scan> {
 pub struct Survey {
     pub summary: Summary,
     pub plan: Plan,
+    pub layout: wada_core::firewall::ValidatedLayout,
+    pub private: PrivateEsp,
     // Keep both identities pinned through the final check and staging.
     _source: File,
     _esp: File,
 }
 
 pub fn survey(config: &Enrollment, id: &str, session: &str) -> Result<Survey> {
+    inspect(config, id, session, None)
+}
+
+pub fn revalidate(record: &super::Record, holder: &str) -> Result<()> {
+    let c = &record.consent;
+    ensure!(c.digest()? == record.digest);
+    let config = enroll(&c.enrollment, c.caller.uid)?;
+    let fresh = inspect(&config, &c.enrollment, &c.id, Some(holder))?;
+    ensure!(fresh.summary == c.plan, "drift under claim");
+    Ok(())
+}
+
+fn inspect(config: &Enrollment, id: &str, session: &str, claimed: Option<&str>) -> Result<Survey> {
     let sys = Path::new("/sys/block").join(&config.node);
     let wwid = || -> Result<String> {
         let path = if sys.join("wwid").try_exists()? {
@@ -207,7 +229,7 @@ pub fn survey(config: &Enrollment, id: &str, session: &str) -> Result<Survey> {
             .collect::<Result<_>>()?,
         source: table,
     };
-    let scan = scan(&mut source, &kernel)?;
+    let scan = scan(&mut source, &kernel, claimed)?;
     let layout = validate(&mut source, &kernel, &scan, &installation)?;
     let mut guests = installation.dedicated.clone();
     guests.push(installation.system);
@@ -215,7 +237,7 @@ pub fn survey(config: &Enrollment, id: &str, session: &str) -> Result<Survey> {
         slot,
         guid: Guid::from_bytes(config.private_guid),
     };
-    // Symbolic numbers only. T30 must re-plan with verified actual bindings.
+    // Symbolic numbers only. Activation re-plans with verified actual bindings.
     let symbolic = |minor| Device { major: 7, minor };
     let plan = planner::plan(
         &layout,
@@ -276,7 +298,11 @@ pub fn survey(config: &Enrollment, id: &str, session: &str) -> Result<Survey> {
             .map(|b| format!("{:x}", Sha256::digest(b))),
         rules,
     };
-    policy::preflight(&summary)?;
+    if claimed.is_some() {
+        policy::guarded(&summary, session)?;
+    } else {
+        policy::preflight(&summary)?;
+    }
     ensure!(
         wwid()? == config.wwid
             && sequence()? == seq
@@ -285,6 +311,8 @@ pub fn survey(config: &Enrollment, id: &str, session: &str) -> Result<Survey> {
     Ok(Survey {
         summary,
         plan,
+        layout,
+        private,
         _source: source,
         _esp: esp,
     })

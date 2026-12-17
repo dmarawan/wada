@@ -8,7 +8,7 @@ use crate::testutil::{DiskImage, Part};
 use anyhow::{Result, ensure};
 
 const MIB: u64 = 1 << 20;
-const CONFIG: Config = Config {
+pub(super) const CONFIG: Config = Config {
     memory_mib: 512,
     vcpus: 2,
     geometry: Geometry {
@@ -28,7 +28,7 @@ const CONFIG: Config = Config {
 #[test]
 fn exact_kvm_arguments() {
     assert_eq!(
-        CONFIG.arguments(Backend::Kvm, 8, 9),
+        CONFIG.arguments(Backend::Kvm, 8, 9, "/usr/share/OVMF/OVMF_CODE_4M.fd"),
         include_str!("kvm.args").lines().collect::<Vec<_>>()
     );
 }
@@ -164,8 +164,13 @@ fn boot_ovmf() -> Result<()> {
     fs::create_dir(&state)?;
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
     let dir = PrivateDir::open(&state)?;
-    let original = fs::read(TEMPLATE)?;
-    let mut vm = CONFIG.start(&dir, &disk, Backend::Fixture)?;
+    let firmware = firmware::discover()?;
+    let original = fs::read(&firmware.template)?;
+    let tpm = tmp.path().join("tpm");
+    fs::create_dir(&tpm)?;
+    fs::set_permissions(&tpm, fs::Permissions::from_mode(0o700))?;
+    let tpm = File::open(tpm)?;
+    let mut vm = CONFIG.start(&dir, &disk, Backend::Fixture, &tpm)?;
     for boot in 1..=2 {
         let pids = [vm.qemu.0.id(), vm.tpm.0.id()];
         ensure!(!state.join("proof").try_exists()? || fs::read(state.join("proof"))?.is_empty());
@@ -210,7 +215,7 @@ fn boot_ovmf() -> Result<()> {
             );
         }
         ensure!(fs::read(state.join("proof"))? == b"WADA-OVMF-DISK");
-        ensure!(fs::read(TEMPLATE)? == original);
+        ensure!(fs::read(&firmware.template)? == original);
         eprintln!(
             "boot {boot}: OVMF loaded the only EFI application from the unlinked disk, shutdown and reaping verified"
         );
@@ -218,7 +223,14 @@ fn boot_ovmf() -> Result<()> {
             fs::remove_file(state.join("proof"))?;
             // Only the known disposable guest may reuse its own variables
             // without a T32 recovery decision. Never expose this bypass.
-            vm = CONFIG.spawn(vm.cwd, vm.vars, &disk, Backend::Fixture)?;
+            vm = CONFIG.spawn(
+                vm.cwd,
+                vm.vars,
+                &disk,
+                Backend::Fixture,
+                &firmware.code,
+                &tpm,
+            )?;
         }
     }
     Ok(())

@@ -44,6 +44,12 @@ pub enum Phase {
     Suppressed,
     PrimaryCreated,
     Staged,
+    Binding,
+    Inactive,
+    Claimed,
+    Verified,
+    Starting,
+    Paused,
     Releasing,
     Released,
     Quarantined,
@@ -74,6 +80,8 @@ pub struct Record {
     pub phase: Phase,
     pub primary: Option<Identity>,
     pub backup: Option<Identity>,
+    #[serde(default)]
+    pub resources: super::mapping::Resources,
 }
 
 impl Record {
@@ -85,6 +93,7 @@ impl Record {
             phase: Phase::Intent,
             primary: None,
             backup: None,
+            resources: Default::default(),
         })
     }
 }
@@ -183,7 +192,13 @@ impl Lock {
                 (Intent, Suppressed)
                     | (Suppressed, PrimaryCreated)
                     | (PrimaryCreated, Staged)
-                    | (Staged, Releasing)
+                    | (Staged, Binding)
+                    | (Binding, Inactive)
+                    | (Inactive, Claimed)
+                    | (Claimed, Verified)
+                    | (Verified, Starting)
+                    | (Starting, Paused)
+                    | (Paused, Releasing)
                     | (Releasing, Released)
             ),
             "invalid registry transition"

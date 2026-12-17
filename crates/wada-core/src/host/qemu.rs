@@ -2,6 +2,7 @@
 //! claims and final revalidation. No disk path or arbitrary command-line
 //! fragments cross this boundary. There is deliberately no CLI entry point.
 
+mod firmware;
 mod ovmf;
 #[cfg(test)]
 mod tests;
@@ -24,7 +25,6 @@ use crate::guid::Guid;
 
 const QEMU: &str = "/usr/bin/qemu-system-x86_64";
 const SWTPM: &str = "/usr/bin/swtpm";
-const TEMPLATE: &str = "/usr/share/OVMF/OVMF_VARS_4M.fd";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
@@ -39,6 +39,8 @@ pub enum Error {
     State,
     #[error("expected a blank OVMF 4M variable template")]
     Firmware,
+    #[error("expected one non-Secure-Boot x86_64 q35 4M OVMF pair, found {0}")]
+    Discovery(String),
     #[error("QEMU reported unexpected disk settings")]
     DiskGraph,
     #[error("unexpected QMP response or VM state")]
@@ -69,6 +71,8 @@ pub struct Config {
 #[derive(Clone, Copy)]
 enum Backend {
     Kvm,
+    #[cfg(feature = "claimed-fixture")]
+    ClaimedFixture,
     // No software fallback or regular-file backend in the installed code.
     #[cfg(test)]
     Fixture,
@@ -78,6 +82,8 @@ impl Backend {
     fn driver(self) -> &'static str {
         match self {
             Backend::Kvm => "host_device",
+            #[cfg(feature = "claimed-fixture")]
+            Backend::ClaimedFixture => "host_device",
             #[cfg(test)]
             Backend::Fixture => "file",
         }
@@ -132,6 +138,8 @@ impl Config {
         let meta = disk.metadata()?;
         let kind = match backend {
             Backend::Kvm => meta.file_type().is_block_device(),
+            #[cfg(feature = "claimed-fixture")]
+            Backend::ClaimedFixture => meta.file_type().is_block_device(),
             #[cfg(test)]
             Backend::Fixture => meta.is_file() && meta.len() == self.geometry.bytes,
         };
@@ -170,10 +178,12 @@ impl Config {
         Ok(())
     }
 
-    fn arguments(self, backend: Backend, disk: RawFd, tpm: RawFd) -> Vec<String> {
+    fn arguments(self, backend: Backend, disk: RawFd, tpm: RawFd, code: &str) -> Vec<String> {
         let driver = backend.driver();
         let (accel, cpu) = match backend {
             Backend::Kvm => ("kvm", "host"),
+            #[cfg(feature = "claimed-fixture")]
+            Backend::ClaimedFixture => ("tcg", "max"),
             #[cfg(test)]
             Backend::Fixture => ("tcg", "max"),
         };
@@ -197,7 +207,7 @@ impl Config {
             "-smp",
             &self.vcpus.to_string(),
             "-drive",
-            "if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+            &format!("if=pflash,unit=0,format=raw,readonly=on,file={code}"),
             "-drive",
             "if=pflash,unit=1,format=raw,file=vars.fd",
             "-chardev",
@@ -233,11 +243,27 @@ impl Config {
     /// Only the unprivileged supervisor may call this after confirmation,
     /// with a duplicate of a claimed firewall descriptor. The caller retains
     /// the claim. Restart/recovery of guest-modified state belongs to T32.
-    pub fn start_paused(self, dir: &PrivateDir, disk: &File) -> Result<Vm, Error> {
-        self.start(dir, disk, Backend::Kvm)
+    pub fn start_paused(self, dir: &PrivateDir, disk: &File, tpm_dir: &File) -> Result<Vm, Error> {
+        self.start(dir, disk, Backend::Kvm, tpm_dir)
     }
 
-    fn start(self, dir: &PrivateDir, disk: &File, backend: Backend) -> Result<Vm, Error> {
+    #[cfg(feature = "claimed-fixture")]
+    pub fn start_claimed_fixture(
+        self,
+        dir: &PrivateDir,
+        disk: &File,
+        tpm_dir: &File,
+    ) -> Result<Vm, Error> {
+        self.start(dir, disk, Backend::ClaimedFixture, tpm_dir)
+    }
+
+    fn start(
+        self,
+        dir: &PrivateDir,
+        disk: &File,
+        backend: Backend,
+        tpm_dir: &File,
+    ) -> Result<Vm, Error> {
         unprivileged()?;
         self.check_disk(disk, backend)?;
         // Pin the same directory as PrivateDir for the children's cwd. Paths
@@ -254,10 +280,21 @@ impl Config {
         {
             return Err(Error::State);
         }
-        let mut template = fs::read(TEMPLATE)?;
+        // Keep TPM state in the distro's swtpm hierarchy. Only the
+        // supervisor selects this empty, worker-owned directory.
+        let tm = tpm_dir.metadata()?;
+        if !tm.is_dir()
+            || tm.uid() != meta.uid()
+            || tm.mode() & 0o7777 != 0o700
+            || (tm.dev(), tm.ino()) == (meta.dev(), meta.ino())
+        {
+            return Err(Error::State);
+        }
+        let firmware = firmware::discover()?;
+        let mut template = fs::read(&firmware.template)?;
         ovmf::seed(&mut template, self.esp)?;
         let vars = dir.create_writable("vars.fd", &template)?;
-        self.spawn(cwd, vars, disk, backend)
+        self.spawn(cwd, vars, disk, backend, &firmware.code, tpm_dir)
     }
 
     fn spawn(
@@ -266,6 +303,8 @@ impl Config {
         vars: PrivateFile,
         disk: &File,
         backend: Backend,
+        code: &str,
+        tpm_dir: &File,
     ) -> Result<Vm, Error> {
         // A connected socketpair has no discoverable name and no window in
         // which another process can connect before QEMU.
@@ -284,7 +323,7 @@ impl Config {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        let tpm = ChildGuard::spawn(swtpm, &cwd, [fd])?;
+        let tpm = ChildGuard::spawn(swtpm, tpm_dir, [fd])?;
         drop(emulator);
 
         let (monitor, guest) = UnixStream::pair()?;
@@ -293,11 +332,15 @@ impl Config {
         let (disk_fd, tpm_fd) = (disk.as_raw_fd(), control.as_raw_fd());
         let mut command = Command::new(QEMU);
         command
-            .args(self.arguments(backend, disk_fd, tpm_fd))
+            .args(self.arguments(backend, disk_fd, tpm_fd, code))
             .stdin(OwnedFd::from(guest.try_clone()?))
             .stdout(OwnedFd::from(guest));
         #[cfg(test)]
         if matches!(backend, Backend::Fixture) {
+            command.args(["-debugcon", "file:proof"]);
+        }
+        #[cfg(feature = "claimed-fixture")]
+        if matches!(backend, Backend::ClaimedFixture) {
             command.args(["-debugcon", "file:proof"]);
         }
         let qemu = ChildGuard::spawn(command, &cwd, [disk_fd, tpm_fd])?;
@@ -317,7 +360,12 @@ impl Config {
         if vm.execute("query-status")?["running"] != false {
             return Err(Error::Monitor);
         }
-        self.check_graph(&vm.execute("query-named-block-nodes")?, backend)?;
+        let graph = vm.execute("query-named-block-nodes")?;
+        #[cfg(feature = "claimed-fixture")]
+        if matches!(backend, Backend::ClaimedFixture) {
+            eprintln!("paused block graph {graph}");
+        }
+        self.check_graph(&graph, backend)?;
         Ok(vm)
     }
 }
@@ -331,6 +379,7 @@ impl ChildGuard {
         keep: [RawFd; N],
     ) -> Result<Self, Error> {
         let dir = cwd.as_raw_fd();
+        let parent = std::process::id() as libc::pid_t;
         if keep.iter().any(|&fd| fd < 3) {
             return Err(Error::Descriptor);
         }
@@ -340,7 +389,9 @@ impl ChildGuard {
         // in the child, never in the supervisor or its other threads.
         unsafe {
             command.pre_exec(move || {
-                if libc::fchdir(dir) != 0
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0
+                    || libc::getppid() != parent
+                    || libc::fchdir(dir) != 0
                     || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
                     || libc::syscall(
                         libc::SYS_close_range,
@@ -382,6 +433,41 @@ pub struct Vm {
 }
 
 impl Vm {
+    #[cfg(feature = "claimed-fixture")]
+    pub fn probe_claimed(&mut self) -> Result<(), Error> {
+        self.resume()?;
+        loop {
+            let event = self.message()?;
+            eprintln!("fixture event {event}");
+            match event["event"].as_str() {
+                Some("BLOCK_IO_ERROR")
+                    if event["data"]["operation"] == "write"
+                        && event["data"]["action"] == "stop" =>
+                {
+                    break;
+                }
+                Some("BLOCK_IO_ERROR" | "SHUTDOWN") | None => return Err(Error::Monitor),
+                _ => (),
+            }
+        }
+        let status = self.execute("query-status")?;
+        let stats = self.execute("query-blockstats")?;
+        eprintln!("after protected write {status} {stats}");
+        let disk = stats
+            .as_array()
+            .and_then(|a| a.iter().find(|n| n["node-name"] == "disk"))
+            .ok_or(Error::DiskGraph)?;
+        if status["running"] != false || disk["stats"]["flush_operations"].as_u64().unwrap_or(0) < 3
+        {
+            return Err(Error::Monitor);
+        }
+        Ok(())
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.qemu.0.id()
+    }
+
     fn message(&mut self) -> Result<Value, Error> {
         let mut line = String::new();
         self.monitor.read_line(&mut line)?;
