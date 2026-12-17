@@ -1,0 +1,258 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Lets a branch run every job, including firewall-dm, before it merges.
+  workflow_dispatch:
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Install and require disk image tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs mtools
+          echo "WADA_REQUIRE_IMAGE_TOOLS=1" >> "$GITHUB_ENV"
+      - run: cargo test --workspace
+
+  # Builds with the oldest Rust the workspace claims to support. Keep the
+  # version here equal to `rust-version` in Cargo.toml.
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.88"
+          targets: x86_64-pc-windows-gnu
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-gnu
+
+  firewall-dm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install fixture and device tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs dmsetup util-linux python3 jq
+          sudo modprobe loop
+          sudo modprobe dm_mod
+      - name: Build unprivileged and run only the firewall fixture as root
+        run: |
+          set -eo pipefail
+          binary=$(cargo test --locked -p wada-core --test firewall_dm --no-run --message-format=json |
+            jq -r 'select(.target.name == "firewall_dm" and .executable != null) | .executable')
+          test -x "$binary"
+          sudo env WADA_DM_TESTS=1 "$binary" --nocapture
+
+  # Builds BCD stores with Windows' own bcdboot on throwaway VHDX files (never
+  # on a real disk), records the disks' IDs and bcdedit's and reg's views of
+  # each store, and checks Wada's BCD reader against them. The uploaded stores
+  # are the fixtures in crates/wada-core/tests/fixtures/bcd.
+  bcd-fixtures:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build BCD stores on throwaway VHDX disks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $work = Join-Path $env:RUNNER_TEMP 'bcd-work'
+          $out = Join-Path $env:RUNNER_TEMP 'bcd-fixtures'
+          New-Item -ItemType Directory -Force $work, "$out\gpt", "$out\mbr" | Out-Null
+          "WADA_BCD_FIXTURES=$out" >> $env:GITHUB_ENV
+          "WADA_BCD_WORK=$work" >> $env:GITHUB_ENV
+
+          function Invoke-Diskpart([string] $name, [string] $script) {
+            $file = Join-Path $work "$name.txt"
+            Set-Content -Path $file -Value $script -Encoding ascii
+            diskpart /s $file
+            if ($LASTEXITCODE -ne 0) { throw "diskpart $name failed with $LASTEXITCODE" }
+          }
+
+          # Just enough of a Windows directory for bcdboot: the boot files,
+          # the BCD template and the loaders it names.
+          function Copy-BootFiles([string] $windows) {
+            New-Item -ItemType Directory -Force "$windows\System32\config" | Out-Null
+            Copy-Item C:\Windows\Boot "$windows\Boot" -Recurse -Force
+            Copy-Item C:\Windows\System32\config\BCD-Template "$windows\System32\config\" -Force
+            foreach ($f in 'winload.efi', 'winload.exe', 'winresume.efi', 'winresume.exe', 'bootstr.dll') {
+              if (Test-Path "C:\Windows\System32\$f") { Copy-Item "C:\Windows\System32\$f" "$windows\System32\" -Force }
+            }
+            # bcdboot reads the entries' descriptions from bootstr.dll's MUI.
+            Get-ChildItem C:\Windows\System32\*\bootstr.dll.mui | ForEach-Object {
+              $lang = Join-Path "$windows\System32" $_.Directory.Name
+              New-Item -ItemType Directory -Force $lang | Out-Null
+              Copy-Item $_.FullName $lang -Force
+            }
+          }
+
+          function Save-Store([string] $dir, [string] $store, [string] $hive) {
+            # Copy the store before bcdedit or reg open it: loading a hive can
+            # write to it.
+            Copy-Item $store "$dir\BCD" -Force
+            Get-ChildItem -Force (Split-Path $store) | Format-Table -AutoSize | Out-String -Width 200 | Set-Content "$dir\esp-listing.txt"
+            bcdedit /store $store /enum all /v | Set-Content "$dir\bcdedit.txt"
+            if ($LASTEXITCODE -ne 0) { throw "bcdedit failed" }
+            $copy = Join-Path $work "$hive.hive"
+            Copy-Item "$dir\BCD" $copy -Force
+            reg load "HKLM\$hive" $copy
+            if ($LASTEXITCODE -ne 0) { throw "reg load failed" }
+            reg query "HKLM\$hive" /s | Set-Content "$dir\reg.txt"
+            reg unload "HKLM\$hive"
+            if ($LASTEXITCODE -ne 0) { throw "reg unload failed" }
+          }
+
+          function Save-Ids([string] $dir, [string] $vhdx, [hashtable] $letters) {
+            $disk = Get-DiskImage -ImagePath $vhdx | Get-Disk
+            $lines = @("style=$($disk.PartitionStyle)", "disk_guid=$($disk.Guid)", "disk_signature=$($disk.Signature)",
+                       "logical_sector=$($disk.LogicalSectorSize)", "physical_sector=$($disk.PhysicalSectorSize)")
+            foreach ($p in Get-Partition -DiskNumber $disk.Number) {
+              # Get-Partition shows no drive letter for an ESP.
+              $role = $letters["$($p.DriveLetter)"]
+              if ($p.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}') { $role = 'esp' }
+              if (-not $role) { $role = "partition$($p.PartitionNumber)" }
+              $lines += "$($role)_number=$($p.PartitionNumber)"
+              $lines += "$($role)_guid=$($p.Guid)"
+              $lines += "$($role)_type=$($p.GptType)$($p.MbrType)"
+              $lines += "$($role)_offset=$($p.Offset)"
+              $lines += "$($role)_size=$($p.Size)"
+            }
+            $lines | Set-Content "$dir\ids.txt"
+            Get-Content "$dir\ids.txt"
+          }
+
+          # GPT: an ESP and an NTFS volume, booted by UEFI. convert gpt adds
+          # an MSR in front of them.
+          $gpt = Join-Path $work 'gpt.vhdx'
+          Invoke-Diskpart 'gpt' @"
+          create vdisk file="$gpt" maximum=1024 type=expandable
+          select vdisk file="$gpt"
+          attach vdisk
+          convert gpt
+          create partition efi size=100
+          format quick fs=fat32 label="System"
+          assign letter=S
+          create partition primary
+          format quick fs=ntfs label="Windows"
+          assign letter=W
+          "@
+          Copy-BootFiles 'W:\Windows'
+          bcdboot W:\Windows /s S: /f UEFI /v
+          if ($LASTEXITCODE -ne 0) { throw "bcdboot UEFI failed" }
+          Save-Store "$out\gpt" 'S:\EFI\Microsoft\Boot\BCD' 'BCD_FIXTURE_GPT'
+          Save-Ids "$out\gpt" $gpt @{ 'S' = 'esp'; 'W' = 'system' }
+
+          # MBR: an active system partition and an NTFS volume, booted by BIOS.
+          # Wada refuses MBR; this store shows what the refused form looks like.
+          $mbr = Join-Path $work 'mbr.vhdx'
+          Invoke-Diskpart 'mbr' @"
+          create vdisk file="$mbr" maximum=1024 type=expandable
+          select vdisk file="$mbr"
+          attach vdisk
+          convert mbr
+          create partition primary size=100
+          format quick fs=ntfs label="System"
+          active
+          assign letter=T
+          create partition primary
+          format quick fs=ntfs label="Windows"
+          assign letter=V
+          "@
+          Copy-BootFiles 'V:\Windows'
+          bcdboot V:\Windows /s T: /f BIOS /v
+          if ($LASTEXITCODE -ne 0) { throw "bcdboot BIOS failed" }
+          Save-Store "$out\mbr" 'T:\Boot\BCD' 'BCD_FIXTURE_MBR'
+          Save-Ids "$out\mbr" $mbr @{ 'T' = 'esp'; 'V' = 'system' }
+
+          # Every other device form bcdedit can write, each in its own loader
+          # object of a copy of the GPT store, so the reader sees each one as
+          # Windows encodes it. A form bcdedit refuses is recorded, not fatal.
+          $forms = "$out\forms"
+          New-Item -ItemType Directory -Force $forms, 'W:\Recovery\WindowsRE' | Out-Null
+          Set-Content 'W:\Recovery\WindowsRE\Winre.wim' 'not a real image'
+          Set-Content 'W:\Recovery\WindowsRE\boot.sdi' 'not a real sdi'
+          Set-Content 'W:\disk.vhdx' 'not a real disk'
+          # W: and V: live in VHDX files here, so bcdedit names them as vhd=
+          # partitions inside those files, unlike bcdboot.
+          $store = Join-Path $work 'forms-store'
+          Copy-Item "$out\gpt\BCD" $store -Force
+          $ids = @()
+          function Invoke-Bcdedit {
+            $text = (bcdedit /store $store @args 2>&1 | Out-String)
+            Write-Host "bcdedit $args -> $LASTEXITCODE $text"
+            if ($LASTEXITCODE -ne 0) { throw "bcdedit $args failed: $text" }
+            $text
+          }
+          function Add-Form([string] $name, [string[]] $device) {
+            try {
+              $text = Invoke-Bcdedit /create /d "Fixture $name" /application osloader
+              $id = [regex]::Match($text, '\{[0-9a-fA-F-]{36}\}').Value
+              if (-not $id) { throw "no identifier in: $text" }
+              Invoke-Bcdedit /set $id device @device | Out-Null
+              Invoke-Bcdedit /set $id osdevice @device | Out-Null
+              $script:ids += "$($name)_object=$id"
+            } catch {
+              $script:ids += "$($name)_failed=$($_.Exception.Message -replace '\s+', ' ')"
+            }
+          }
+          try {
+            Invoke-Bcdedit /create '{ramdiskoptions}' /d 'Fixture ramdisk options' | Out-Null
+            Invoke-Bcdedit /set '{ramdiskoptions}' ramdisksdidevice partition=W: | Out-Null
+            Invoke-Bcdedit /set '{ramdiskoptions}' ramdisksdipath '\Recovery\WindowsRE\boot.sdi' | Out-Null
+          } catch {
+            $ids += "ramdiskoptions_failed=$($_.Exception.Message -replace '\s+', ' ')"
+          }
+          Add-Form 'boot' @('boot')
+          Add-Form 'ramdisk' @('ramdisk=[W:]\Recovery\WindowsRE\Winre.wim,{ramdiskoptions}')
+          Add-Form 'file' @('file=[W:]\disk.vhdx')
+          Add-Form 'locate' @('locate=\Windows\system32\winload.efi')
+          Add-Form 'locate_bare' @('locate')
+          Add-Form 'other_disk' @('partition=C:')
+          Add-Form 'mbr_disk' @('partition=V:')
+          $ids | Set-Content "$forms\objects.txt"
+          Get-Content "$forms\objects.txt"
+          Save-Store $forms $store 'BCD_FIXTURE_FORMS'
+          Copy-Item "$out\gpt\ids.txt" "$forms\ids.txt"
+          $c = Get-Partition -DriveLetter C
+          $cd = $c | Get-Disk
+          @("c_disk_style=$($cd.PartitionStyle)", "c_disk_guid=$($cd.Guid)", "c_disk_signature=$($cd.Signature)",
+            "c_partition_guid=$($c.Guid)", "c_partition_offset=$($c.Offset)") | Add-Content "$forms\objects.txt"
+      - name: Check Wada's BCD reader against the fresh stores
+        run: cargo test -p wada-core --lib bcd -- --nocapture
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bcd-fixtures
+          path: ${{ runner.temp }}/bcd-fixtures
+          if-no-files-found: error
+      - name: Detach the VHDX disks
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in 'gpt', 'mbr') {
+            $vhdx = Join-Path $env:WADA_BCD_WORK "$name.vhdx"
+            if (Test-Path $vhdx) {
+              Set-Content -Path "$env:WADA_BCD_WORK\detach-$name.txt" -Encoding ascii -Value "select vdisk file=`"$vhdx`"`ndetach vdisk"
+              diskpart /s "$env:WADA_BCD_WORK\detach-$name.txt"
+            }
+          }
+          Get-DiskImage -ImagePath (Join-Path $env:WADA_BCD_WORK 'gpt.vhdx') -ErrorAction SilentlyContinue | Format-List Attached
+          exit 0

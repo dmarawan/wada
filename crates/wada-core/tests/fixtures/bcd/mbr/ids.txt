@@ -1,0 +1,15 @@
+style=MBR
+disk_guid=
+disk_signature=1894057694
+logical_sector=512
+physical_sector=4096
+esp_number=1
+esp_guid=
+esp_type=7
+esp_offset=65536
+esp_size=104857600
+system_number=2
+system_guid=
+system_type=7
+system_offset=104923136
+system_size=967770112

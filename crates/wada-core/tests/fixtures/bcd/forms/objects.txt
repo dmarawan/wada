@@ -1,0 +1,12 @@
+boot_object={f93f6e6a-fa52-11f1-8ac5-e4fade20dc0a}
+ramdisk_object={f94750dc-fa52-11f1-8ac5-e4fade20dc0a}
+file_object={f94e9538-fa52-11f1-8ac5-e4fade20dc0a}
+locate_object={f9553c9b-fa52-11f1-8ac5-e4fade20dc0a}
+locate_bare_object={f95c327b-fa52-11f1-8ac5-e4fade20dc0a}
+other_disk_object={f964aaa9-fa52-11f1-8ac5-e4fade20dc0a}
+mbr_disk_object={f96eaec8-fa52-11f1-8ac5-e4fade20dc0a}
+c_disk_style=GPT
+c_disk_guid={eee15bf4-19a3-414e-901c-160cf276ba52}
+c_disk_signature=
+c_partition_guid={6dac14b4-03cf-40bc-a178-4e89b2c5c4a0}
+c_partition_offset=121634816
