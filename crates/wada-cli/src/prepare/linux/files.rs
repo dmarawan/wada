@@ -81,6 +81,26 @@ pub fn plan(root: &Path, path: &str, contents: &str) -> Result<Option<Change>> {
     }))
 }
 
+/// Two new files in one missing directory: only the first creates it, and
+/// undo, which runs from the end, leaves its removal to that first one.
+pub fn share_dirs(changes: &mut [Change]) {
+    let mut created: Vec<String> = vec![];
+    for change in changes {
+        if let Change::File {
+            path, created_dir, ..
+        } = change
+            && *created_dir
+        {
+            let dir = path.rsplit_once('/').map(|(d, _)| d).unwrap_or_default();
+            if created.iter().any(|d| d == dir) {
+                *created_dir = false;
+            } else {
+                created.push(dir.to_owned());
+            }
+        }
+    }
+}
+
 pub fn sync_dir(dir: &Path) -> Result<()> {
     File::open(dir)
         .and_then(|d| d.sync_all())

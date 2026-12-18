@@ -74,6 +74,49 @@ private copy with a new partition GUID and a new FAT volume ID.
   vmwgfx under Hyprland and Omarchy's desktop stays black
   ([the Linux guest](windows-host-vmware.md#the-linux-guest)); the native boot and
   other VMs keep the GPU. greetd and login shells read `/etc/profile.d`.
+- **Hyper-V.** For Windows' Hyper-V backend
+  ([windows-host-hyperv.md](windows-host-hyperv.md)), when some installed
+  kernel has `hv_vmbus`. Every file applies only under Hyper-V.
+  - Initramfs drivers: `hv_vmbus` and `hv_storvsc` (mode A's
+    passed-through disk), `hv_sock` (mode B's disk over a Hyper-V socket),
+    `hyperv_keyboard`, `hid_hyperv` and `hyperv_drm` (a disk passphrase
+    prompt). A driver goes in when some kernel has it as a module and every
+    kernel has it; a kernel without `hv_vmbus` or `hv_storvsc` is a warning,
+    not a refusal, since VMware does not need them. mkinitcpio gets
+    `/etc/mkinitcpio.conf.d/wada-hyperv.conf` with the drivers marked `?`
+    (skipped by a kernel that lacks one); dracut gets
+    `/etc/dracut.conf.d/90-wada-hyperv.conf`; initramfs-tools gets nothing
+    and a note.
+  - Mode B's hook: the same mkinitcpio drop-in puts `wada-nbd` before the
+    first of `encrypt`, `lvm2`, `mdadm_udev`, `btrfs`, `resume` and
+    `filesystems` (or last), so Linux's disk is attached before anything
+    looks for root. It does so only while the wada-guest package provides
+    the hook (`/usr/lib/initcpio/install/wada-nbd` or `/etc/initcpio/...`)
+    and only on a busybox initramfs (`udev`, no `systemd`), which is what
+    the hook's run script is for. The check runs each time mkinitcpio
+    builds, so a package installed later is picked up when pacman rebuilds
+    the images. A systemd-based initramfs, or a later drop-in that sets
+    `HOOKS` again, is a warning: Hyper-V can then boot this Linux only from
+    a disk of its own (mode A).
+  - The GPU: `/etc/systemd/system/usr-lib-wsl.mount` mounts the WADAGPU disk
+    (FAT32, written by Wada at each start with the host's driver-store
+    folder and WSL's GPU libraries) read-only on `/usr/lib/wsl`, where those
+    libraries look for the driver store dxgkrnl names. Its
+    `ConditionVirtualization=microsoft` keeps it off elsewhere, and
+    `/etc/udev/rules.d/90-wada-gpu.rules` starts it only when that disk
+    appears, so a VM without a GPU never waits for it. systemd creates the
+    empty `/usr/lib/wsl` directory the first time it mounts there; undo
+    leaves that directory.
+  - `/etc/profile.d/wada-hyperv.sh` sets `GALLIUM_DRIVER=d3d12` and puts
+    `/usr/lib/wsl/lib` on `LD_LIBRARY_PATH` only under Hyper-V with
+    `/dev/dxg` (dxgkrnl loaded) and the libraries mounted. The FAT32 disk
+    holds no symlinks, so the library path stands in for WSL's
+    `ld.so.conf` entry, and `ldconfig` is never run in the VM, where it
+    would rewrite the native boot's cache. Everything started from the
+    login session gets it, Hyprland included; how well Hyprland draws that
+    way is still to be measured.
+  - dxgkrnl itself is out of tree and not Wada's to build: a kernel without
+    it is a note naming the dxgkrnl-dkms package.
 - Then `systemctl daemon-reload` (fstab and the drop-ins), then the
   initramfs generator if a drop-in for it was written.
 
@@ -134,6 +177,10 @@ exists.
   the commands; mkinitcpio, dracut, update-initramfs and systemctl have not
   been run by Wada's tests.
 - Booting a Linux whose kernels are on the ESP is not supported yet.
+- Not yet checked on Omarchy: that `mkinitcpio -P` refreshes the UKI Limine
+  boots (Omarchy installs it with limine-mkinitcpio-hook), and that Hyprland
+  starts on `hyperv_drm`.
+- The wada-guest package (the guest NBD program and its hook) is not packaged yet.
 - initramfs-tools with `MODULES=dep` or `list` is refused, not fixed.
 - Only systemd systems, a UTF-8 `/etc/fstab`, and option fields without
   quotes are handled. Units are looked for in `/usr/lib/systemd/system`,

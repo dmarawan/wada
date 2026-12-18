@@ -1,7 +1,8 @@
 //! Native Linux preparation: the virtio drivers the VM's root disk needs go
 //! into the initramfs, fstab mounts whose partitions the VM will not have
-//! become optional, services that drive real hardware skip the VM, and
-//! Hyprland draws in software when the VM is VMware's.
+//! become optional, services that drive real hardware skip the VM,
+//! Hyprland draws in software when the VM is VMware's, and under Hyper-V the
+//! initramfs has its drivers and apps get the GPU partition.
 //!
 //! Every function takes the system's root directory. The real run uses `/`;
 //! tests lay out a fake system in a temporary directory. Nothing is ever
@@ -12,6 +13,7 @@ mod checks;
 mod files;
 mod fstab;
 mod graphics;
+mod hyperv;
 mod initramfs;
 mod journal;
 mod services;
@@ -95,14 +97,17 @@ impl Change {
             Self::File { path, contents, .. } => {
                 let body = contents
                     .lines()
-                    .filter(|l| !l.starts_with('#') && !l.starts_with('['))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                vec![if undo {
-                    format!("Remove {path}")
+                    .filter(|l| !l.starts_with('#') && !l.starts_with('[') && !l.is_empty())
+                    .collect::<Vec<_>>();
+                if undo {
+                    vec![format!("Remove {path}")]
+                } else if body.len() <= 1 {
+                    vec![format!("Create {path}: {}", body.join(" "))]
                 } else {
-                    format!("Create {path}: {body}")
-                }]
+                    let mut lines = vec![format!("Create {path}:")];
+                    lines.extend(body.iter().map(|l| format!("    {l}")));
+                    lines
+                }
             }
             Self::Fstab { before, after, .. } => {
                 let (from, to) = if undo {
@@ -191,6 +196,14 @@ pub fn inspect(root: &Path, guards: &[String]) -> Result<Plan> {
     let graphics = graphics::plan(root)?;
     plan.notes.extend(graphics.notes);
     plan.changes.extend(graphics.change);
+
+    let hyperv = hyperv::plan(root)?;
+    plan.notes.extend(hyperv.notes);
+    plan.warnings.extend(hyperv.warnings);
+    plan.changes.extend(hyperv.changes);
+    plan.generator = plan.generator.or(hyperv.generator);
+    plan.daemon_reload |= hyperv.daemon_reload;
+    files::share_dirs(&mut plan.changes);
 
     plan.warnings.extend(checks::hibernation(root));
     Ok(plan)
