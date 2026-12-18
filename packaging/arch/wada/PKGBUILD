@@ -1,0 +1,54 @@
+pkgname=wada
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Boot the other OS of a dual boot as a virtual machine'
+arch=('x86_64')
+url='https://github.com/dmarawan/wada'
+license=('unknown')
+depends=('gcc-libs' 'glibc')
+optdepends=('mkinitcpio: to boot this Linux under Hyper-V from a disk shared with Windows')
+makedepends=('cargo')
+provides=('wada-guest')
+conflicts=('wada-guest')
+# wada-guest runs in the initramfs and outlives switch-root, so it is built
+# static, and Arch's debug split would only take symbols from it.
+options=('!debug' '!lto')
+
+# Builds from the checkout this file sits in: the release workflow builds
+# the tagged tree, and a branch can be installed and tried the same way.
+_root=$(realpath "$startdir/../../..")
+_musl=x86_64-unknown-linux-musl
+
+prepare() {
+    local libdir
+    libdir=$(rustc --print target-libdir --target "$_musl" 2>/dev/null) || libdir=
+    if [[ ! -d $libdir ]]; then
+        error "Rust's $_musl target is missing."
+        plain "Install rust-musl, or with rustup: rustup target add $_musl"
+        return 1
+    fi
+    cd "$_root"
+    cargo fetch --locked
+    cargo fetch --locked --target "$_musl"
+}
+
+build() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --frozen --release -p wada-cli
+    cargo build --frozen --release -p wada-guest --target "$_musl"
+}
+
+check() {
+    cd "$_root"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo test --frozen --release -p wada-guest --target "$_musl"
+    "$srcdir/target/release/wada" --version
+}
+
+package() {
+    install -Dm755 "$srcdir/target/release/wada" "$pkgdir/usr/bin/wada"
+    install -Dm755 "$srcdir/target/$_musl/release/wada-guest" "$pkgdir/usr/bin/wada-guest"
+    install -Dm644 "$_root/packaging/mkinitcpio/wada-nbd/install" "$pkgdir/usr/lib/initcpio/install/wada-nbd"
+    install -Dm644 "$_root/packaging/mkinitcpio/wada-nbd/run" "$pkgdir/usr/lib/initcpio/hooks/wada-nbd"
+}
