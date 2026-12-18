@@ -1,0 +1,6 @@
+#!/usr/bin/bash
+build() {
+    # Use coreutils for O_DIRECT even when the initramfs uses BusyBox.
+    add_binary /usr/bin/dd /usr/bin/fixture-dd
+    add_runscript
+}

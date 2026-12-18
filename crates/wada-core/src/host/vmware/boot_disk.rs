@@ -9,6 +9,8 @@
 //! independent-nonpersistent from a read-only file: what the guest writes
 //! there is gone at power-off.
 
+use std::io::{Cursor, Write};
+
 use thiserror::Error;
 
 use crate::fat::format::{FormatError, FormatOptions, format};
@@ -16,6 +18,7 @@ use crate::firewall::planner::encode;
 use crate::gpt::strict::Geometry;
 use crate::gpt::{GptPartition, GptTable};
 use crate::guid::{Guid, types};
+use crate::vhdx;
 
 /// Files in the VM folder for the boot disk.
 pub const BOOT_IMAGE: &str = "boot.img";
@@ -59,6 +62,8 @@ pub enum BootDiskError {
     Fat(#[from] FormatError),
     #[error("could not write the boot disk's partition table: {0}")]
     Gpt(String),
+    #[error("could not encode the boot disk as VHDX: {0}")]
+    Vhdx(#[from] vhdx::Error),
 }
 
 /// What the VM boots: the file at `path` on the partition `esp`.
@@ -110,6 +115,27 @@ pub fn limine_conf(target: &BootTarget) -> Result<String, BootDiskError> {
 /// backup. The same target always gives the same bytes.
 pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
     let conf = limine_conf(target)?;
+    gpt_image(
+        types::EFI_SYSTEM,
+        &[
+            ("EFI/BOOT/BOOTX64.EFI", LIMINE),
+            ("EFI/BOOT/limine.conf", conf.as_bytes()),
+        ],
+    )
+}
+
+/// Write the same GPT and ESP into a fixed VHDX. See [`vhdx::write_fixed`]
+/// for destination and seed requirements.
+pub fn write_vhdx(
+    target: &BootTarget,
+    out: &mut impl Write,
+    seed: &[u8],
+) -> Result<(), BootDiskError> {
+    vhdx::write_fixed(&mut Cursor::new(image(target)?), out, seed)?;
+    Ok(())
+}
+
+fn gpt_image(type_guid: Guid, files: &[(&str, &[u8])]) -> Result<Vec<u8>, BootDiskError> {
     let sectors = DISK_BYTES / SECTOR;
     let first = MIB / SECTOR;
     let last = sectors - 1 - first;
@@ -118,7 +144,7 @@ pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
         disk_guid: DISK_GUID,
         partitions: vec![GptPartition {
             number: 1,
-            type_guid: types::EFI_SYSTEM,
+            type_guid,
             unique_guid: PARTITION_GUID,
             first_lba: first,
             last_lba: last,
@@ -142,10 +168,7 @@ pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
             hidden_sectors: first as u32,
             min_free_bytes: 0,
         },
-        &[
-            ("EFI/BOOT/BOOTX64.EFI", LIMINE),
-            ("EFI/BOOT/limine.conf", conf.as_bytes()),
-        ],
+        files,
     )?;
     let mut disk = primary;
     disk.extend_from_slice(&volume);

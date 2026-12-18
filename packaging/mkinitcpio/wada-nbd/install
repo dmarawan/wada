@@ -1,0 +1,15 @@
+#!/usr/bin/bash
+
+build() {
+    add_binary /usr/bin/wada-guest
+    add_module nbd
+    add_module vsock
+    add_module hv_sock
+    add_module virtio_pci
+    add_module vmw_vsock_virtio_transport
+    add_runscript
+}
+
+help() {
+    echo 'Attach the Wada NBD disk over vsock before root discovery. Place before encrypt and lvm2.'
+}

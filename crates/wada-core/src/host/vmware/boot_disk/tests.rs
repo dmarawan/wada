@@ -263,3 +263,65 @@ fn ovmf_boots_the_shared_disks_loader_through_the_boot_disk() {
         ))
     );
 }
+
+#[test]
+fn vhdx_payload_is_the_same_boot_disk() {
+    let t = target("/EFI/limine/BOOTX64.EFI");
+    let mut vhdx = Vec::new();
+    write_vhdx(&t, &mut vhdx, b"boot test").unwrap();
+    assert_eq!(&vhdx[..8], b"vhdxfile");
+    // Follow the BAT region descriptor and every payload entry. A fixed
+    // disk this small fits in the first chunk, before the first bitmap.
+    let bat = 192 * 1024 + 16 + 16;
+    let offset = u64::from_le_bytes(vhdx[bat..bat + 8].try_into().unwrap()) as usize;
+    for (i, block) in image(&t)
+        .unwrap()
+        .as_chunks::<{ MIB as usize }>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let entry = offset + i * 8;
+        let pointer = u64::from_le_bytes(vhdx[entry..entry + 8].try_into().unwrap());
+        assert_eq!(pointer % MIB, 6);
+        let at = (pointer - 6) as usize;
+        assert!(&vhdx[at..at + block.len()] == block, "wrong boot block {i}");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires an administrator on a disposable Windows runner"]
+fn windows_reads_fixed_vhdx() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{env, fs::File, process::Command};
+    let dir = tempfile::tempdir_in(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?)?;
+    let path = dir.path().join("fixture.vhdx");
+    // Windows normally hides ESPs. Use a Basic Data partition to exercise
+    // automatic drive-letter assignment without changing a disk's attributes.
+    let payload: Vec<u8> = (0..4097).map(|i| i as u8).collect();
+    let raw = gpt_image(types::MICROSOFT_BASIC_DATA, &[("WADA.BIN", &payload)])?;
+    vhdx::write_fixed(
+        &mut Cursor::new(raw),
+        &mut File::create_new(&path)?,
+        b"windows fixture",
+    )?;
+    let status = Command::new("pwsh")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            include_str!("mount-vhdx.ps1"),
+        ])
+        .env("WADA_TEST_VHDX", &path)
+        .env(
+            "WADA_TEST_HEX",
+            payload
+                .iter()
+                .map(|b| format!("{b:02X}"))
+                .collect::<String>(),
+        )
+        .status()?;
+    assert!(status.success(), "Windows VHDX read failed: {status}");
+    dir.close()?;
+    Ok(())
+}
