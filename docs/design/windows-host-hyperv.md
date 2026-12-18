@@ -91,7 +91,36 @@ Wada serves the disk itself:
   (read-only, with its own FAT reader) and puts them on the boot disk with
   a Limine entry using the native entry's command line plus `wada.nbd`.
 
-## Boot
+How `wada start` runs a mode B session (`run_shared` in
+`crates/wada-cli/src/windows_vm/hyperv.rs`):
+
+1. `wada enroll --hyperv` picks mode B when the whole-disk admission
+   refuses the disk; the VMware backend's admission must then pass for the Linux
+   partitions, and the disk must have 512-byte sectors (the guest's NBD
+   client uses the export's 512-byte minimum).
+2. Wada reads the shared ESP read-only with its FAT32 reader, finds
+   `limine.conf` (next to the native loader, then where Limine looks) and
+   takes the entry Limine boots by default (`crates/wada-core/src/limine.rs`).
+   A `linux` entry gives a kernel and initramfs files; an `efi` entry, such
+   as Omarchy's unified kernel image, gives one image, whose built-in
+   `.cmdline` is used when the entry sets none.
+3. The boot VHDX holds Limine, those files and a config that boots them at
+   once with the native command line plus `wada.nbd=<port>`. The port is
+   the enrollment id; its Hyper-V socket service is registered for Linux
+   guests (`GuestCommunicationServices`) and removed with the enrollment.
+4. The fingerprint covers the disk's plan, the VM's settings, the boot
+   entry and the command line, not the files: a kernel update does not
+   make `--quick` ask again.
+5. Wada locks the approved partitions' volumes for the session, as for
+   VMware, configures the VM without a physical disk, and binds a Hyper-V
+   socket listener to that VM's id only before starting it. It serves the
+   NBD export of the VMware plan (`shared::export`): its copies of the GPT
+   in memory, the approved partitions in place, zeros and refused writes
+   elsewhere. A reboot inside Linux connects again.
+6. Linux needs Wada for its disk until the VM is off, so Wada waits as long
+   as that takes. Closing Wada's window takes Linux's disk away, as would
+   Windows shutting down before the guest has.
+
 
 As with [VMware](windows-host-vmware.md#the-linux-guest): a small boot VHDX
 that Wada writes with Limine. Mode A chainloads the native loader

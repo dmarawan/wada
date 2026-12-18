@@ -51,6 +51,10 @@ struct Enrollment {
     /// Hyper-V only: give the VM a partition of the GPU.
     #[serde(default)]
     gpu: bool,
+    /// Hyper-V only: Windows uses the disk too, so Wada serves the approved
+    /// partitions to the VM (mode B) instead of handing it the disk.
+    #[serde(default)]
+    shared: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,7 +342,8 @@ fn linux_partitions(disk: &FoundDisk) -> Vec<&GptPartition> {
         .collect()
 }
 
-fn describe(disk: &FoundDisk, approved: &[Guid], plan: &VmdkPlan, locks: &[String]) {
+/// `engine` locks the volumes: VMware itself, or Wada for Hyper-V.
+fn describe(disk: &FoundDisk, approved: &[Guid], plan: &VmdkPlan, locks: &[String], engine: &str) {
     let sector = disk.table.sector_size;
     println!(
         "Disk: \\\\.\\PhysicalDrive{} ({}, serial {})",
@@ -377,7 +382,7 @@ fn describe(disk: &FoundDisk, approved: &[Guid], plan: &VmdkPlan, locks: &[Strin
         println!("Windows has no volume on these partitions.");
     } else {
         println!(
-            "Windows has {} volume(s) on these partitions, mounted nowhere; VMware locks \
+            "Windows has {} volume(s) on these partitions, mounted nowhere; {engine} locks \
              and dismounts them while the VM runs.",
             locks.len()
         );
@@ -459,13 +464,14 @@ pub fn enroll(o: EnrollOptions) -> Result<()> {
         network: network.to_owned(),
         backend: Backend::Vmware,
         gpu: false,
+        shared: false,
     };
     e.memory_mib = e.memory_mib / 4 * 4;
     vmware::vmx(&e.settings(false)?)?;
     let (disk, locks) = win::check_disk(&e.identity(), &approved)?;
     let (head, tail) = win::read_metadata(&disk)?;
     let plan = vmdk::plan(&disk.table, disk.geometry, &approved, head, tail)?;
-    describe(&disk, &approved, &plan, &locks);
+    describe(&disk, &approved, &plan, &locks, "VMware");
     println!(
         "Memory: {} MiB, CPUs: {}, network: {}",
         e.memory_mib,
@@ -731,7 +737,7 @@ fn run(id: Option<String>, o: &StartOptions) -> Result<Outcome> {
     let (disk, locks) = win::check_disk(&identity, &e.partitions)?;
     let (head, tail) = win::read_metadata(&disk)?;
     let plan = vmdk::plan(&disk.table, disk.geometry, &e.partitions, head, tail)?;
-    describe(&disk, &e.partitions, &plan, &locks);
+    describe(&disk, &e.partitions, &plan, &locks, "VMware");
     let boot_image = boot_image(&disk, &e.partitions);
     let vmx = vmware::vmx(&e.settings(boot_image.is_some())?)?;
     let names = Names {
@@ -1112,6 +1118,7 @@ mod tests {
             network: "internet".into(),
             backend: Backend::Hyperv,
             gpu: true,
+            shared: true,
         };
         let text = serde_json::to_string(&e).unwrap();
         assert!(text.contains(r#""backend":"hyperv""#));
@@ -1125,6 +1132,6 @@ mod tests {
             "serial":null,"partitions":[],"memory_mib":2048,"cpus":1,"network":"none"}"#;
         let e: Enrollment = serde_json::from_str(old).unwrap();
         assert_eq!(e.backend, Backend::Vmware);
-        assert!(!e.gpu);
+        assert!(!e.gpu && !e.shared);
     }
 }

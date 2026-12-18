@@ -59,8 +59,9 @@ pub struct EnrollOptions {
     #[arg(long, value_parser = ["internet", "internet-and-host", "none"], conflicts_with = "remove")]
     pub network: Option<String>,
     /// On a Windows host: run Linux in Hyper-V instead of VMware, with a share
-    /// of the GPU. Hyper-V gets the whole disk, so Linux must have a disk of
-    /// its own that Windows does not use.
+    /// of the GPU. On a disk of its own Linux gets the whole disk; on one it
+    /// shares with Windows, Wada serves only Linux's partitions, which needs
+    /// the wada-guest package installed in Linux.
     #[arg(long, conflicts_with_all = ["system", "esp", "dedicated", "remove"])]
     pub hyperv: bool,
     /// With --hyperv: no share of the GPU.

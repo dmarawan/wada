@@ -251,6 +251,11 @@ impl VmdkPlan {
         &self.rows
     }
 
+    /// The disk's size in 512-byte sectors.
+    pub fn sectors(&self) -> u64 {
+        self.sectors
+    }
+
     /// The disk's sectors before its first usable LBA, served read-only.
     pub fn head(&self) -> &[u8] {
         &self.head

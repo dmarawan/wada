@@ -1,9 +1,11 @@
-//! Hyper-V as the engine for a Linux guest on a Windows host (mode A):
-//! the VM's settings and the environment Wada's PowerShell script reads.
+//! Hyper-V as the engine for a Linux guest on a Windows host: the VM's
+//! settings and the environment Wada's PowerShell script reads.
 //! Pure text, so every platform tests it. See
 //! docs/design/windows-host-hyperv.md.
 
 use thiserror::Error;
+
+pub mod shared;
 
 /// Run by Windows PowerShell with `WADA_HV_ACTION` set to one of
 /// [`Action`]. Values reach it only through the environment.
@@ -52,7 +54,11 @@ pub enum Action {
     Check,
     /// Writes the GPU transfer disk when the host's driver files changed.
     Transfer,
-    /// Creates or updates the VM, attaches its disks and starts it.
+    /// Creates or updates the VM and attaches its disks; prints `id=<VM id>`.
+    Configure,
+    /// Starts the configured VM.
+    Boot,
+    /// Configure, then Boot.
     Start,
     /// Waits until the VM is off, then detaches the physical disk.
     Wait,
@@ -69,6 +75,8 @@ impl Action {
         match self {
             Action::Check => "check",
             Action::Transfer => "transfer",
+            Action::Configure => "configure",
+            Action::Boot => "boot",
             Action::Start => "start",
             Action::Wait => "wait",
             Action::State => "state",
@@ -95,6 +103,12 @@ pub fn vm_env(id: &str) -> Vec<(&'static str, String)> {
     vec![
         ("WADA_HV_NAME", vm_name(id)),
         ("WADA_HV_NOTES", vm_notes(id)),
+        (
+            "WADA_HV_SERVICE",
+            shared::port(id)
+                .map(|p| shared::service_id(p).to_string().to_ascii_lowercase())
+                .unwrap_or_default(),
+        ),
     ]
 }
 
@@ -105,12 +119,14 @@ pub struct Disk {
     pub bytes: u64,
 }
 
-/// The environment for [`SCRIPT`]. `folder` is the VM's folder, a Windows
-/// path. `boot` says whether Wada wrote [`BOOT_VHDX`] there; without it the
-/// VM boots from the physical disk's own fallback loader.
+/// The environment for [`SCRIPT`]. `disk` is the physical disk the VM
+/// gets whole (mode A); without one, Wada serves the disk itself (mode B).
+/// `folder` is the VM's folder, a Windows path. `boot` says whether Wada
+/// wrote [`BOOT_VHDX`] there; without it the VM boots from the physical
+/// disk's own fallback loader.
 pub fn script_env(
     s: &Settings,
-    disk: &Disk,
+    disk: Option<&Disk>,
     folder: &str,
     boot: bool,
 ) -> Result<Vec<(&'static str, String)>, SettingsError> {
@@ -141,8 +157,14 @@ pub fn script_env(
             }
             .to_owned(),
         ),
-        ("WADA_HV_DISK", disk.number.to_string()),
-        ("WADA_HV_DISK_BYTES", disk.bytes.to_string()),
+        (
+            "WADA_HV_DISK",
+            disk.map(|d| d.number.to_string()).unwrap_or_default(),
+        ),
+        (
+            "WADA_HV_DISK_BYTES",
+            disk.map(|d| d.bytes.to_string()).unwrap_or_default(),
+        ),
         (
             "WADA_HV_BOOT",
             if boot { file(BOOT_VHDX) } else { String::new() },
@@ -202,12 +224,16 @@ mod tests {
     fn the_script_gets_every_value_from_the_environment() {
         let env = script_env(
             &settings(),
-            &DISK,
+            Some(&DISK),
             r"C:\ProgramData\Wada\hyperv\e1353b85\",
             true,
         )
         .unwrap();
         assert_eq!(get(&env, "WADA_HV_NAME"), "Wada Linux e1353b85");
+        assert_eq!(
+            get(&env, "WADA_HV_SERVICE"),
+            "e1353b85-facb-11e6-bd58-64006a7986d3"
+        );
         assert!(get(&env, "WADA_HV_NOTES").contains("e1353b85"));
         assert_eq!(
             get(&env, "WADA_HV_FOLDER"),
@@ -251,7 +277,9 @@ mod tests {
             network: Network::Off,
             ..settings()
         };
-        let env = script_env(&s, &DISK, r"C:\W", false).unwrap();
+        let env = script_env(&s, None, r"C:\W", false).unwrap();
+        assert_eq!(get(&env, "WADA_HV_DISK"), "");
+        assert_eq!(get(&env, "WADA_HV_DISK_BYTES"), "");
         assert_eq!(get(&env, "WADA_HV_BOOT"), "");
         assert_eq!(get(&env, "WADA_HV_TRANSFER"), "");
         assert_eq!(get(&env, "WADA_HV_NETWORK"), "none");
@@ -259,7 +287,7 @@ mod tests {
 
     #[test]
     fn refuses_bad_settings() {
-        let env = |s: Settings| script_env(&s, &DISK, r"C:\W", true).map(|_| ());
+        let env = |s: Settings| script_env(&s, Some(&DISK), r"C:\W", true).map(|_| ());
         assert_eq!(
             env(Settings {
                 id: "e1353b8",
@@ -315,6 +343,8 @@ mod tests {
         for action in [
             Action::Check,
             Action::Transfer,
+            Action::Configure,
+            Action::Boot,
             Action::Start,
             Action::Wait,
             Action::State,

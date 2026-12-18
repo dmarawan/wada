@@ -6,6 +6,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 # Hyper-V's own Default Switch, by id: its name is translated.
 $DefaultSwitch = 'c08cb7b8-9b3c-408e-8e30-5e16a3aeb444'
+$ServiceKeys = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices'
 
 function Assert-HyperV {
     if (-not (Get-Command Get-VM -ErrorAction SilentlyContinue)) {
@@ -66,6 +67,92 @@ function Get-DriverFolder($gpu) {
         if ($folder) { return $folder }
     }
     throw "Could not find the driver-store folder of $($gpu.Name)."
+}
+
+# Creates the VM or brings its settings back to Wada's, and attaches its
+# disks. The VM must be off.
+function Set-WadaVm {
+    $vm = Find-WadaVm
+    $memory = [int64]$env:WADA_HV_MEMORY_BYTES
+    if (-not $vm) {
+        $vm = New-VM -Name $env:WADA_HV_NAME -Generation 2 -NoVHD -Path $env:WADA_HV_FOLDER -MemoryStartupBytes $memory
+        Set-VM -VM $vm -Notes $env:WADA_HV_NOTES
+    }
+    if ($vm.State -ne 'Off') {
+        throw "The VM is $($vm.State). Wada starts it only when it is off, and never resumes a saved state."
+    }
+    if (@(Get-VMSnapshot -VM $vm).Count) {
+        throw 'The VM has checkpoints. Wada never starts one: a checkpoint applied to a changed disk corrupts it. Delete them in Hyper-V Manager.'
+    }
+    # A saved state resumed against a disk the native boot has changed
+    # would corrupt it, so the VM is shut down, never saved.
+    Set-VM -VM $vm -CheckpointType Disabled -AutomaticCheckpointsEnabled $false `
+        -AutomaticStartAction Nothing -AutomaticStopAction ShutDown `
+        -GuestControlledCacheTypes $true -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB
+    Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes $memory
+    Set-VMProcessor -VM $vm -Count ([int]$env:WADA_HV_CPUS)
+
+    Get-VMHardDiskDrive -VM $vm | Remove-VMHardDiskDrive
+    Get-VMDvdDrive -VM $vm | Remove-VMDvdDrive
+    $boot = $null
+    if ($env:WADA_HV_BOOT) {
+        $boot = Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 0 -Path $env:WADA_HV_BOOT -Passthru
+    }
+    $physical = $null
+    if ($env:WADA_HV_DISK) {
+        # Mode A: the whole disk, which Wada took offline.
+        $disk = Get-Disk -Number ([int]$env:WADA_HV_DISK)
+        if (-not $disk.IsOffline) { throw "Disk $($disk.Number) is online; Hyper-V can only have an offline disk." }
+        if ([uint64]$disk.Size -ne [uint64]$env:WADA_HV_DISK_BYTES) {
+            throw "Disk $($disk.Number) is not the disk Wada checked; nothing was started."
+        }
+        $physical = Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 1 -DiskNumber $disk.Number -Passthru
+    } else {
+        # Mode B: Wada serves the disk over a Hyper-V socket, which a Linux
+        # guest reaches only once its service is registered.
+        $key = Join-Path $ServiceKeys "{$($env:WADA_HV_SERVICE)}"
+        New-Item -Path $key -Force | Out-Null
+        Set-ItemProperty -Path $key -Name ElementName -Value "Wada disk for $($env:WADA_HV_NAME)"
+    }
+    if ($env:WADA_HV_TRANSFER) {
+        Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 2 -Path $env:WADA_HV_TRANSFER
+    }
+    $first = if ($boot) { $boot } else { $physical }
+    if (-not $first) { throw 'The VM has no disk to boot.' }
+    Set-VMFirmware -VM $vm -EnableSecureBoot Off -FirstBootDevice $first
+
+    $nics = @(Get-VMNetworkAdapter -VM $vm)
+    if ($env:WADA_HV_NETWORK -eq 'default') {
+        $switch = Get-VMSwitch | Where-Object { $_.Id -eq $DefaultSwitch }
+        if (-not $switch) {
+            throw 'Hyper-V has no Default Switch, so the VM would have no network. Enroll again with --network none.'
+        }
+        if ($nics.Count) {
+            $nics | Connect-VMNetworkAdapter -VMSwitch $switch
+        } else {
+            Add-VMNetworkAdapter -VM $vm -SwitchName $switch.Name
+        }
+    } else {
+        $nics | Remove-VMNetworkAdapter
+    }
+
+    if (Get-Command Get-VMGpuPartitionAdapter -ErrorAction SilentlyContinue) {
+        Get-VMGpuPartitionAdapter -VM $vm | Remove-VMGpuPartitionAdapter
+    }
+    if ($env:WADA_HV_TRANSFER) {
+        $gpu = Get-Gpu
+        if ((Get-Command Add-VMGpuPartitionAdapter).Parameters.ContainsKey('InstancePath')) {
+            Add-VMGpuPartitionAdapter -VM $vm -InstancePath $gpu.Name
+        } else {
+            Add-VMGpuPartitionAdapter -VM $vm
+        }
+        Set-VMGpuPartitionAdapter -VM $vm `
+            -MinPartitionVRAM 1 -MaxPartitionVRAM $gpu.MaxPartitionVRAM -OptimalPartitionVRAM $gpu.OptimalPartitionVRAM `
+            -MinPartitionEncode 1 -MaxPartitionEncode $gpu.MaxPartitionEncode -OptimalPartitionEncode $gpu.OptimalPartitionEncode `
+            -MinPartitionDecode 1 -MaxPartitionDecode $gpu.MaxPartitionDecode -OptimalPartitionDecode $gpu.OptimalPartitionDecode `
+            -MinPartitionCompute 1 -MaxPartitionCompute $gpu.MaxPartitionCompute -OptimalPartitionCompute $gpu.OptimalPartitionCompute
+    }
+    $vm
 }
 
 function Remove-PhysicalDisk($vm) {
@@ -137,77 +224,23 @@ switch ($env:WADA_HV_ACTION) {
         [IO.File]::WriteAllText($keyPath, $key)
     }
 
-    'start' {
+    'configure' {
+        Assert-HyperV
+        $vm = Set-WadaVm
+        "id=$($vm.Id)"
+    }
+
+    'boot' {
         Assert-HyperV
         $vm = Find-WadaVm
-        $memory = [int64]$env:WADA_HV_MEMORY_BYTES
-        if (-not $vm) {
-            $vm = New-VM -Name $env:WADA_HV_NAME -Generation 2 -NoVHD -Path $env:WADA_HV_FOLDER -MemoryStartupBytes $memory
-            Set-VM -VM $vm -Notes $env:WADA_HV_NOTES
-        }
-        if ($vm.State -ne 'Off') {
-            throw "The VM is $($vm.State). Wada starts it only when it is off, and never resumes a saved state."
-        }
-        if (@(Get-VMSnapshot -VM $vm).Count) {
-            throw 'The VM has checkpoints. Wada never starts one: a checkpoint applied to a changed disk corrupts it. Delete them in Hyper-V Manager.'
-        }
-        # A saved state resumed against a disk the native boot has changed
-        # would corrupt it, so the VM is shut down, never saved.
-        Set-VM -VM $vm -CheckpointType Disabled -AutomaticCheckpointsEnabled $false `
-            -AutomaticStartAction Nothing -AutomaticStopAction ShutDown `
-            -GuestControlledCacheTypes $true -LowMemoryMappedIoSpace 1GB -HighMemoryMappedIoSpace 32GB
-        Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes $memory
-        Set-VMProcessor -VM $vm -Count ([int]$env:WADA_HV_CPUS)
+        if (-not $vm) { throw 'The VM is gone from Hyper-V.' }
+        Start-VM -VM $vm
+        'Running'
+    }
 
-        Get-VMHardDiskDrive -VM $vm | Remove-VMHardDiskDrive
-        Get-VMDvdDrive -VM $vm | Remove-VMDvdDrive
-        $disk = Get-Disk -Number ([int]$env:WADA_HV_DISK)
-        if (-not $disk.IsOffline) { throw "Disk $($disk.Number) is online; Hyper-V can only have an offline disk." }
-        if ([uint64]$disk.Size -ne [uint64]$env:WADA_HV_DISK_BYTES) {
-            throw "Disk $($disk.Number) is not the disk Wada checked; nothing was started."
-        }
-        $boot = $null
-        if ($env:WADA_HV_BOOT) {
-            $boot = Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 0 -Path $env:WADA_HV_BOOT -Passthru
-        }
-        $physical = Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 1 -DiskNumber $disk.Number -Passthru
-        if ($env:WADA_HV_TRANSFER) {
-            Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 2 -Path $env:WADA_HV_TRANSFER
-        }
-        $first = if ($boot) { $boot } else { $physical }
-        Set-VMFirmware -VM $vm -EnableSecureBoot Off -FirstBootDevice $first
-
-        $nics = @(Get-VMNetworkAdapter -VM $vm)
-        if ($env:WADA_HV_NETWORK -eq 'default') {
-            $switch = Get-VMSwitch | Where-Object { $_.Id -eq $DefaultSwitch }
-            if (-not $switch) {
-                throw 'Hyper-V has no Default Switch, so the VM would have no network. Enroll again with --network none.'
-            }
-            if ($nics.Count) {
-                $nics | Connect-VMNetworkAdapter -VMSwitch $switch
-            } else {
-                Add-VMNetworkAdapter -VM $vm -SwitchName $switch.Name
-            }
-        } else {
-            $nics | Remove-VMNetworkAdapter
-        }
-
-        if (Get-Command Get-VMGpuPartitionAdapter -ErrorAction SilentlyContinue) {
-            Get-VMGpuPartitionAdapter -VM $vm | Remove-VMGpuPartitionAdapter
-        }
-        if ($env:WADA_HV_TRANSFER) {
-            $gpu = Get-Gpu
-            if ((Get-Command Add-VMGpuPartitionAdapter).Parameters.ContainsKey('InstancePath')) {
-                Add-VMGpuPartitionAdapter -VM $vm -InstancePath $gpu.Name
-            } else {
-                Add-VMGpuPartitionAdapter -VM $vm
-            }
-            Set-VMGpuPartitionAdapter -VM $vm `
-                -MinPartitionVRAM 1 -MaxPartitionVRAM $gpu.MaxPartitionVRAM -OptimalPartitionVRAM $gpu.OptimalPartitionVRAM `
-                -MinPartitionEncode 1 -MaxPartitionEncode $gpu.MaxPartitionEncode -OptimalPartitionEncode $gpu.OptimalPartitionEncode `
-                -MinPartitionDecode 1 -MaxPartitionDecode $gpu.MaxPartitionDecode -OptimalPartitionDecode $gpu.OptimalPartitionDecode `
-                -MinPartitionCompute 1 -MaxPartitionCompute $gpu.MaxPartitionCompute -OptimalPartitionCompute $gpu.OptimalPartitionCompute
-        }
+    'start' {
+        Assert-HyperV
+        $vm = Set-WadaVm
         Start-VM -VM $vm
         'Running'
     }
@@ -264,6 +297,7 @@ switch ($env:WADA_HV_ACTION) {
             if ("$($vm.State)" -ne 'Off') { throw "The VM is $($vm.State); shut Linux down first." }
             Remove-VM -VM $vm -Force
         }
+        Remove-Item -Path (Join-Path $ServiceKeys "{$($env:WADA_HV_SERVICE)}") -ErrorAction SilentlyContinue
     }
 
     default { throw "unknown action '$($env:WADA_HV_ACTION)'" }

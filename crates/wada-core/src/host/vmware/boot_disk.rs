@@ -115,12 +115,12 @@ pub fn limine_conf(target: &BootTarget) -> Result<String, BootDiskError> {
 /// backup. The same target always gives the same bytes.
 pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
     let conf = limine_conf(target)?;
-    gpt_image(
-        types::EFI_SYSTEM,
+    disk(
         &[
             ("EFI/BOOT/BOOTX64.EFI", LIMINE),
             ("EFI/BOOT/limine.conf", conf.as_bytes()),
         ],
+        DISK_BYTES,
     )
 }
 
@@ -135,8 +135,36 @@ pub fn write_vhdx(
     Ok(())
 }
 
+/// The smallest boot disk, in whole MiB, that holds `payload` bytes of
+/// files besides Limine, with room for FAT's own structures.
+pub fn disk_bytes_for(payload: u64) -> u64 {
+    let needed = payload + LIMINE.len() as u64 + payload / 32 + 8 * MIB;
+    needed.next_multiple_of(MIB).max(DISK_BYTES)
+}
+
+/// A boot disk of `bytes` (whole MiB, at least the default size): GPT, one
+/// ESP holding `files`, GPT backup.
+pub fn disk(files: &[(&str, &[u8])], bytes: u64) -> Result<Vec<u8>, BootDiskError> {
+    partition_disk(types::EFI_SYSTEM, files, bytes)
+}
+
+// The Windows test needs a partition type Windows gives a drive letter.
+#[cfg(test)]
 fn gpt_image(type_guid: Guid, files: &[(&str, &[u8])]) -> Result<Vec<u8>, BootDiskError> {
-    let sectors = DISK_BYTES / SECTOR;
+    partition_disk(type_guid, files, DISK_BYTES)
+}
+
+fn partition_disk(
+    type_guid: Guid,
+    files: &[(&str, &[u8])],
+    bytes: u64,
+) -> Result<Vec<u8>, BootDiskError> {
+    if bytes < DISK_BYTES || !bytes.is_multiple_of(MIB) {
+        return Err(BootDiskError::Gpt(format!(
+            "a boot disk of {bytes} bytes is not a whole number of MiB from 38 MiB"
+        )));
+    }
+    let sectors = bytes / SECTOR;
     let first = MIB / SECTOR;
     let last = sectors - 1 - first;
     let table = GptTable {
@@ -153,7 +181,7 @@ fn gpt_image(type_guid: Guid, files: &[(&str, &[u8])]) -> Result<Vec<u8>, BootDi
         }],
     };
     let geometry = Geometry {
-        bytes: DISK_BYTES,
+        bytes,
         logical: SECTOR,
         physical: SECTOR,
         alignment_offset: 0,
@@ -173,7 +201,7 @@ fn gpt_image(type_guid: Guid, files: &[(&str, &[u8])]) -> Result<Vec<u8>, BootDi
     let mut disk = primary;
     disk.extend_from_slice(&volume);
     disk.extend_from_slice(&backup);
-    debug_assert_eq!(disk.len() as u64, DISK_BYTES);
+    debug_assert_eq!(disk.len() as u64, bytes);
     Ok(disk)
 }
 
