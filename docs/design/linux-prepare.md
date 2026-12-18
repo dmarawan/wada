@@ -16,10 +16,10 @@ hibernate, before Windows boots this Linux as a VM.
 
 ## What changes
 
-In the VM, Wada's QEMU gives the guest a q35 machine with OVMF, its disk on
-virtio-blk (on virtio-pci), virtio-net and virtio-vga. The disk shows only
-the Linux's own partitions; Windows' partitions are absent, and the ESP is a
-private copy with a new partition GUID and a new FAT volume ID.
+On a Windows host, VMware and Hyper-V share the real EFI system partition
+(ESP) with the Linux guest. The private ESP with a different UUID belongs
+to the Linux-host configuration. Prepare also includes drivers for QEMU's
+virtio devices.
 
 - **Initramfs drivers.** The root disk is found from the initramfs, so it
   needs `virtio_pci` and `virtio_blk`. Wada reads `modules.builtin` and
@@ -31,7 +31,9 @@ private copy with a new partition GUID and a new FAT volume ID.
   `hostonly`) would otherwise leave the drivers out on hardware without
   virtio.
   - mkinitcpio: `/etc/mkinitcpio.conf.d/wada.conf` with
-    `MODULES+=(virtio_pci virtio_blk)`, then `mkinitcpio -P`. mkinitcpio
+    `MODULES+=(virtio_pci virtio_blk)`, then `mkinitcpio -P`. When
+    `/usr/bin/limine-mkinitcpio` exists, both apply and undo run
+    `limine-mkinitcpio` instead. This also works without presets. mkinitcpio
     appends drop-ins to `mkinitcpio.conf`, so your `MODULES` stay, and
     `MODULES` is never filtered by `autodetect`. mkinitcpio skips drop-ins
     when given `-c`, so Wada refuses if a preset sets `ALL_config` or
@@ -95,8 +97,13 @@ private copy with a new partition GUID and a new FAT volume ID.
     and only on a busybox initramfs (`udev`, no `systemd`), which is what
     the hook's run script is for. The check runs each time mkinitcpio
     builds, so a package installed later is picked up when pacman rebuilds
-    the images. A systemd-based initramfs, or a later drop-in that sets
-    `HOOKS` again, is a warning: Hyper-V can then boot this Linux only from
+    the images. To check the effective `HOOKS`, even the preview sources
+    the system's trusted `/etc/mkinitcpio.conf` and the drop-ins in
+    `/etc/mkinitcpio.conf.d/*.conf` in name order in Bash, skipping Wada's files. This runs
+    local configuration code as the caller. If evaluation fails Wada
+    reports that it could not read the hooks. A systemd-based initramfs,
+    or a later drop-in that resets `HOOKS`, triggers a warning.
+    Hyper-V can then boot this Linux only from
     a disk of its own (mode A).
   - The GPU: `/etc/systemd/system/usr-lib-wsl.mount` mounts the WADAGPU disk
     (FAT32, written by Wada at each start with the host's driver-store
@@ -125,19 +132,14 @@ is and not recorded. A file of that name with other contents is refused.
 
 ## Warnings only
 
-- **The ESP and kernel updates.** If a FAT partition is mounted at `/boot`,
-  `/efi` or `/boot/efi` (in fstab, or mounted by systemd), the VM will not
-  find it: it sees a private ESP with a new UUID. When that partition holds
-  the kernels or initramfs images (Arch with systemd-boot, for example),
-  Wada leaves its mount as it is and refuses `--guard` for it. In the VM the
-  boot then stops in emergency mode, which is safer than booting with an
-  empty `/boot`: a kernel update there would write the new kernel into the
-  root filesystem while changing `/usr/lib/modules`, and the native boot
-  would load the old kernel without its modules. When the kernels are
-  elsewhere, the plan suggests `--guard` for the ESP mount. Solving this
-  (a private ESP for the Linux guest like the Windows guest's, and blocking
-  or redirecting kernel and initramfs updates while running as a VM) is
-  still open.
+- **The ESP and kernel updates.** Wada checks FAT mounts at `/boot`,
+  `/efi` and `/boot/efi`. Windows-host backends keep the real ESP visible
+  with its existing UUID. Leave the mount required if it holds kernels or
+  initramfs images. Wada refuses `--guard` for these mounts because updating
+  a kernel with an empty `/boot` can leave the native kernel without its
+  matching modules. A private ESP on a Linux host has a different UUID.
+  Only in that case, with kernels stored elsewhere, consider `--guard`
+  for the ESP mount to avoid emergency mode.
 - **Hibernation.** If the Linux can resume (`resume=` on the kernel command
   line, in `/etc/kernel/cmdline` or `/etc/default/grub`, mkinitcpio's
   `resume` hook, Debian's `RESUME=`, or `/sys/power/resume` other than
@@ -170,16 +172,18 @@ own files; a journal naming anything else is refused.
 the firmware's DMI data). `--apply` and the preview refuse while a journal
 exists.
 
+## Checked on Omarchy
+
+The owner confirmed that `limine-mkinitcpio` rebuilds and signs the UKI
+with Wada's drop-in. In Hyper-V mode B, `wada-nbd` runs between `block`
+and `encrypt`. Linux unlocked LUKS and booted the btrfs root. Hyprland
+0.57.2 with Lua configuration started on `hyperv_drm` using llvmpipe.
+`Virtual-1` defaults to 1024×768 and offers modes up to 1920×1080 at 60 Hz.
+
 ## Limits
 
-- Nothing here has yet been tested by booting a real Linux in Wada's VM.
-  The tests use fake system trees in temporary directories and only record
-  the commands; mkinitcpio, dracut, update-initramfs and systemctl have not
-  been run by Wada's tests.
-- Booting a Linux whose kernels are on the ESP is not supported yet.
-- Not yet checked on Omarchy: that `mkinitcpio -P` refreshes the UKI Limine
-  boots (Omarchy installs it with limine-mkinitcpio-hook), and that Hyprland
-  starts on `hyperv_drm`.
+- Automated prepare tests use temporary system trees and record the
+  rebuild commands. They do not sign or boot a UKI.
 - initramfs-tools with `MODULES=dep` or `list` is refused, not fixed.
 - Only systemd systems, a UTF-8 `/etc/fstab`, and option fields without
   quotes are handled. Units are looked for in `/usr/lib/systemd/system`,

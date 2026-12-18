@@ -62,8 +62,8 @@ How `wada start` runs a mode A session (`crates/wada-cli/src/windows_vm/hyperv.r
 7. The script creates or updates the VM, attaches the boot VHDX, the disk
    and the transfer VHDX, and starts it. If that fails, the disk goes
    straight back online.
-8. Wada opens `vmconnect` and waits for the VM to be off, then detaches the
-   disk, brings it online and deletes the record. If it cannot tell
+8. Wada opens `vmconnect` and waits for the VM to be off, then detaches all
+   drives, brings the physical disk online and deletes the record. If it cannot tell
    whether the VM is off, the disk stays offline for step 1 to handle.
 
 The PowerShell script is `crates/wada-core/src/host/hyperv/wada-hyperv.ps1`,
@@ -113,7 +113,8 @@ How `wada start` runs a mode B session (`run_shared` in
    make `--quick` ask again.
 5. Wada locks the approved partitions' volumes for the session, as for
    VMware, configures the VM without a physical disk, and binds a Hyper-V
-   socket listener to that VM's id only before starting it. It serves the
+   socket listener on the wildcard address before starting it. Wada checks
+   the peer VM ID and reports each accepted disk connection. It serves the
    NBD export of the VMware plan (`shared::export`): its copies of the GPT
    in memory, the approved partitions in place, zeros and refused writes
    elsewhere. A reboot inside Linux connects again.
@@ -158,6 +159,13 @@ Wada drives Hyper-V through Windows PowerShell's Hyper-V module, as
 script text. The VM is kept per enrollment with checkpoints off and
 `AutomaticStopAction ShutDown`: a saved state resumed against a changed disk
 would corrupt it, so Wada never saves one.
+
+In both modes, once the VM is off, `wait` detaches every hard drive,
+including the boot VHDX, any physical disk and the GPU transfer VHDX.
+Recovery through `detach` does the same after checking the VM is off.
+The files remain intact. VMConnect still offers Start, but the VM has
+nothing to boot from. At the next Wada start, `Set-WadaVm` attaches the
+drives again after Wada checks the session.
 
 ## What Hyper-V lacks next to VMware
 

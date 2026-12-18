@@ -4,8 +4,9 @@
 //! only under Hyper-V. See docs/design/linux-prepare.md.
 
 use std::path::Path;
+use std::process::Command;
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
 use super::Change;
 use super::files::{self, at};
@@ -136,50 +137,57 @@ fn present(root: &Path, path: &str) -> Result<bool> {
     Ok(std::fs::symlink_metadata(at(root, path)?).is_ok())
 }
 
-// The words of the HOOKS array mkinitcpio ends up with, ignoring Wada's
-// drop-in: the last assignment in mkinitcpio.conf and the drop-ins in the
-// order mkinitcpio reads them. A `+=` line adds to what came before.
+// mkinitcpio configuration is trusted shell code. Use one clean shell so
+// conditional assignments and arrays survive across drop-ins. Only the
+// final NUL-delimited result belongs on stdout.
 fn effective_hooks(root: &Path) -> Result<(Vec<String>, Option<String>)> {
-    let mut sources = vec!["/etc/mkinitcpio.conf".to_owned()];
-    let name = MKINITCPIO_DROPIN.rsplit('/').next().unwrap_or_default();
-    let mut later = None;
-    for file in initramfs::list(root, "/etc/mkinitcpio.conf.d")? {
-        if file.ends_with(".conf") && file != name {
-            sources.push(format!("/etc/mkinitcpio.conf.d/{file}"));
-        }
-    }
-    let mut hooks: Vec<String> = vec![];
-    for source in sources {
-        for line in initramfs::read_text(root, &source)?
-            .unwrap_or_default()
-            .lines()
-        {
-            let line = line.trim();
-            let (append, value) = if let Some(v) = line.strip_prefix("HOOKS+=") {
-                (true, v)
-            } else if let Some(v) = line.strip_prefix("HOOKS=") {
-                (false, v)
-            } else {
-                continue;
-            };
-            let words = value
-                .trim_start_matches('(')
-                .split(')')
-                .next()
-                .unwrap_or_default()
-                .split_whitespace()
-                .map(|w| w.trim_matches(['"', '\'']).to_owned());
-            if !append {
-                hooks.clear();
-            }
-            hooks.extend(words);
-            let dropin = source.strip_prefix("/etc/mkinitcpio.conf.d/");
-            if !append && dropin.is_some_and(|file| file > name) {
-                later = Some(source.clone());
-            }
-        }
-    }
-    Ok((hooks, later))
+    let out = Command::new("/bin/bash")
+        .env_clear()
+        .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin")
+        .env("LC_ALL", "C")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            r#"
+shopt -s nullglob
+source "$1" >/dev/null || exit 1
+_wada_later=
+_wada_probing=no
+for _wada_file in "$1.d"/*.conf; do
+    [[ $_wada_file == "$2" || $_wada_file == "$3" ]] && continue
+    # Probe whether a later assignment would discard Wada's hook,
+    # even if it resets HOOKS to exactly the same list.
+    if [[ $_wada_file > $2 && $_wada_probing == no ]]; then
+        _wada_probing=yes
+        HOOKS+=(wada-nbd)
+    fi
+    source "$_wada_file" >/dev/null || exit 1
+    if [[ $_wada_probing == yes && -z $_wada_later && " ${HOOKS[*]} " != *" wada-nbd "* ]]; then
+        _wada_later=/etc/mkinitcpio.conf.d/${_wada_file##*/}
+    fi
+done
+printf '%s\0' "$_wada_later" "${HOOKS[@]}"
+"#,
+            "wada-prepare",
+        ])
+        .arg(at(root, "/etc/mkinitcpio.conf")?)
+        .arg(at(root, MKINITCPIO_DROPIN)?)
+        .arg(at(root, initramfs::MKINITCPIO_DROPIN)?)
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "mkinitcpio configuration failed in bash"
+    );
+    let output = String::from_utf8(out.stdout)?;
+    let (later, hooks) = output.split_once('\0').context("missing bash output")?;
+    let hooks: Vec<_> = hooks
+        .split_terminator('\0')
+        .filter(|hook| !hook.is_empty() && *hook != "wada-nbd")
+        .map(str::to_owned)
+        .collect();
+    ensure!(!hooks.is_empty(), "HOOKS is empty");
+    Ok((hooks, (!later.is_empty()).then(|| later.to_owned())))
 }
 
 pub fn plan(root: &Path) -> Result<HypervPlan> {
@@ -273,7 +281,30 @@ fn mkinitcpio(root: &Path, modules: &[&str], plan: &mut HypervPlan) -> Result<()
         ));
         return Ok(());
     }
-    let (hooks, later) = effective_hooks(root)?;
+    match effective_hooks(root) {
+        Ok((hooks, later)) => check_hooks(root, plan, &hooks, later)?,
+        Err(err) => plan.warnings.push(format!(
+            "Wada could not read HOOKS from the mkinitcpio configuration ({err:#}). Check that wada-nbd runs before Linux looks for its root disk."
+        )),
+    }
+    if add(
+        root,
+        plan,
+        MKINITCPIO_DROPIN,
+        &mkinitcpio_contents(modules),
+        || format!("{MKINITCPIO_DROPIN} already adds Hyper-V's drivers for mkinitcpio"),
+    )? {
+        plan.generator = Some(Generator::Mkinitcpio);
+    }
+    Ok(())
+}
+
+fn check_hooks(
+    root: &Path,
+    plan: &mut HypervPlan,
+    hooks: &[String],
+    later: Option<String>,
+) -> Result<()> {
     let has = |name: &str| hooks.iter().any(|h| h == name);
     let installed = HOOK_FILES
         .into_iter()
@@ -292,15 +323,6 @@ fn mkinitcpio(root: &Path, modules: &[&str], plan: &mut HypervPlan) -> Result<()
         plan.notes.push(
             "Linux on a disk shared with Windows boots under Hyper-V once the wada package (with wada-guest and its wada-nbd hook) is installed".to_owned(),
         );
-    }
-    if add(
-        root,
-        plan,
-        MKINITCPIO_DROPIN,
-        &mkinitcpio_contents(modules),
-        || format!("{MKINITCPIO_DROPIN} already adds Hyper-V's drivers for mkinitcpio"),
-    )? {
-        plan.generator = Some(Generator::Mkinitcpio);
     }
     Ok(())
 }
@@ -327,8 +349,6 @@ fn add(
 
 #[cfg(test)]
 mod tests {
-    use std::process::Command;
-
     use super::*;
     use crate::prepare::linux::tests::Fake;
 
@@ -417,6 +437,62 @@ mod tests {
     }
 
     #[test]
+    fn omarchy_selects_the_busybox_hooks_and_rebuilds_the_array() {
+        let fake = omarchy();
+        fake.write("/etc/mkinitcpio.conf", "platform=x86_64\n");
+        fake.write(
+            "/etc/mkinitcpio.conf.d/00-omarchy-hooks.conf",
+            r#"
+case "$platform" in
+    apple) HOOKS=(base systemd block filesystems) ;;
+    *) HOOKS=(base udev kms block encrypt filesystems) ;;
+esac
+"#,
+        );
+        fake.write(
+            "/etc/mkinitcpio.conf.d/omarchy_hooks.conf",
+            r#"
+echo "config output"
+_omarchy_hooks=("${HOOKS[@]/kms/omarchy-kms}")
+HOOKS=("${_omarchy_hooks[@]}")
+"#,
+        );
+        assert!(plan(fake.root()).unwrap().warnings.is_empty());
+        for path in [MKINITCPIO_DROPIN, initramfs::MKINITCPIO_DROPIN] {
+            fake.write(path, "return 1\n");
+        }
+        let (hooks, later) = effective_hooks(fake.root()).unwrap();
+        assert_eq!(
+            hooks,
+            [
+                "base",
+                "udev",
+                "omarchy-kms",
+                "block",
+                "encrypt",
+                "filesystems"
+            ]
+        );
+        assert_eq!(later, None);
+    }
+
+    #[test]
+    fn unreadable_hooks_do_not_imply_systemd() {
+        let fake = omarchy();
+        for failure in ["return 1", "HOOKS=(", "unset HOOKS"] {
+            fake.write("/etc/mkinitcpio.conf.d/omarchy_hooks.conf", failure);
+            let p = plan(fake.root()).unwrap();
+            assert!(
+                p.warnings
+                    .iter()
+                    .any(|w| w.contains("could not read HOOKS"))
+            );
+            assert!(!p.warnings.iter().any(|w| w.contains("systemd-based")));
+            assert!(paths(&p).contains(&MKINITCPIO_DROPIN));
+        }
+    }
+
+    #[test]
     fn a_systemd_initramfs_or_a_later_hooks_line_is_warned_about() {
         // Fake::arch's initramfs is systemd-based.
         let fake = Fake::arch();
@@ -430,6 +506,7 @@ mod tests {
 
         let fake = omarchy();
         fake.write("/etc/mkinitcpio.conf.d/zz-local.conf", OMARCHY_HOOKS);
+        fake.write("/etc/mkinitcpio.conf.d/zzz-extra.conf", "HOOKS+=(extra)\n");
         let p = plan(fake.root()).unwrap();
         assert!(
             p.warnings[0].contains("zz-local.conf sets HOOKS"),

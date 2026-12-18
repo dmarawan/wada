@@ -159,7 +159,9 @@ function Set-WadaVm {
 }
 
 function Remove-PhysicalDisk($vm) {
-    Get-VMHardDiskDrive -VM $vm | Where-Object { $null -ne $_.DiskNumber } | Remove-VMHardDiskDrive
+    # VMConnect offers Start after shutdown. Leave nothing bootable until
+    # Set-WadaVm has admitted the disks again for the next session.
+    Get-VMHardDiskDrive -VM $vm | Remove-VMHardDiskDrive
 }
 
 switch ($env:WADA_HV_ACTION) {

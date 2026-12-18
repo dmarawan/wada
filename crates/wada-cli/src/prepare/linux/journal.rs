@@ -45,13 +45,13 @@ impl Journal {
         }
     }
 
-    pub fn commands(&self) -> Vec<&'static [&'static str]> {
+    pub fn commands(&self, root: &Path) -> Vec<&'static [&'static str]> {
         Plan {
             generator: self.generator,
             daemon_reload: self.daemon_reload,
             ..Plan::default()
         }
-        .commands()
+        .commands(root)
     }
 
     // Undo deletes and rewrites files from this record, so it may only name

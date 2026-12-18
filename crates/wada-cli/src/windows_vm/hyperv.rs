@@ -686,6 +686,7 @@ fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
             loop {
                 match listener.accept() {
                     Ok(mut stream) => {
+                        println!("Linux connected to its disk.");
                         if let Err(err) = export.serve(&mut stream, &mut guest_disk) {
                             eprintln!("note: Linux's disk connection ended: {err}");
                         }
