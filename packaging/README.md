@@ -6,14 +6,14 @@ output exclusively. A worker drops supplementary groups and changes to the
 dedicated unprivileged `wada-vm` account before starting swtpm and QEMU.
 The service checks the claimed file description with KCMP_FILE and repeats
 admission while QEMU is paused. After the final checks
-it records `Running` and resumes the guest (T32). When Windows shuts down,
+it records `Running` and resumes the guest. When Windows shuts down,
 or `stop` presses the VM's power button, the service syncs the disk,
 seals the firmware variables and TPM state for the next boot, and releases
 the mapping. A failed activation, drift or unverified
 release leaves the disk guarded for recovery. Never remove a map by name
 alone. The kernel loop and dm modules must be available before start.
 
-The VM's display, sound and USB redirection go over SPICE (T44). The SPICE
+The VM's display, sound and USB redirection go over SPICE. The SPICE
 socket stays in the `wada-vm`-owned state directory. `wada view` gets each
 channel from the service as a passed socket and shows it with
 `remote-viewer` in the desktop session; see
@@ -39,7 +39,7 @@ persistent StateDirectory paths before enrollment. Enable the socket.
 The registry must be on persistent local storage. Ensure the packaged and
 persistent guest rules are available during early boot, including the
 initramfs where applicable. Do not deploy for live guests until that ordering
-and the T30 claims have been qualified.
+and the device-mapper claims have been qualified.
 
 Provision a locked system user `wada-vm` with KVM access via its primary
 group, no disk group, no login shell and no other processes. Install QEMU
@@ -57,10 +57,10 @@ chooses the state paths.
 
 ## Enrollment and protocol
 
-Create records with `sudo wada enroll` (T43). It finds the clean,
+Create records with `sudo wada enroll`. It finds the clean,
 unmounted Windows system volumes, shows what the VM will and will not
 reach, and runs `/usr/libexec/wada-service --enroll` as root. That mode
-builds the private ESP with T7 and writes the record, then runs the same
+builds the private ESP and writes the record, then runs the same
 survey a launch runs and removes both files if it fails. It only reads the
 disk. `sudo wada enroll --remove <id>` undoes an enrollment unless a
 session of it is unfinished; the VM's firmware variables and TPM state are
@@ -81,7 +81,7 @@ Its JSON fields are as follows.
 - `private_guid` is the new ESP's 16-byte array in on-disk order.
   `private_sha256` authenticates the exact root-owned 0600 file
   `/var/lib/wada/private/<enrollment>.esp`. This is a pre-provisioned
-  fixture contract pending T7 and T39. Hash equality alone cannot establish
+  fixture contract. Hash equality alone cannot establish
   BCD correctness or bootability.
 
 Send a single JSON object of up to 256 bytes per connection to the Unix

@@ -1,4 +1,4 @@
-// Disposable T31 fixture only. The only disk must have the exact test
+// Disposable test fixture only. The only disk must have the exact test
 // geometry, private FAT and MSR canary before this probe can issue a write.
 // UEFI 2.10 sections 4, 7 and 13, x64 ABI.
 typedef unsigned long long u64;

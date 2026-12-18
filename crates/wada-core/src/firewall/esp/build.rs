@@ -1,4 +1,4 @@
-//! Builds the private ESP (T7): a fresh FAT32 volume that holds a copy of the
+//! Builds the private ESP: a fresh FAT32 volume that holds a copy of the
 //! Windows boot files and nothing else, so the VM never writes the real ESP.
 //!
 //! The real ESP is read through a window that cannot reach outside its

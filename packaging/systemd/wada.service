@@ -17,7 +17,7 @@ ProtectHome=read-only
 ProtectKernelModules=yes
 ProtectControlGroups=yes
 # AF_INET and AF_INET6 are for the guest's network only: passt, or QEMU's
-# user networking, run as wada-vm and inherit this list (T46). The supervisor
+# user networking, run as wada-vm and inherit this list. The supervisor
 # itself opens no network sockets.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 RestrictRealtime=yes

@@ -4,7 +4,7 @@ Use an elevated terminal on x64 Windows 10 (1709 or later) or 11. Extract
 [virtio-win](https://github.com/virtio-win/virtio-win-pkg-scripts#downloads)
 to a trusted folder. The agent expects the media layout with `viostor` and
 `NetKVM`, each containing `w10\amd64` or `w11\amd64` for the installed OS.
-It also stages the display guest tools when the media has them (T45):
+It also stages the display guest tools when the media has them:
 `vioserial` for the installed OS, and `qxldod`, which virtio-win ships only
 for `w10` and which also serves Windows 11.
 

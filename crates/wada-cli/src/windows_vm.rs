@@ -1,4 +1,4 @@
-//! `wada enroll` and `wada start` on a Windows host (T49): boot the Linux of
+//! `wada enroll` and `wada start` on a Windows host: boot the Linux of
 //! this dual boot in VMware Workstation, from its own partitions on the disk
 //! Windows shares with it. Everything else on that disk stays out of the
 //! VM's reach. See docs/design/windows-host-vmware.md.
@@ -574,7 +574,7 @@ fn ignore_ctrl_c() {
 
 /// The VM's boot disk, which starts the loader the PC's firmware starts
 /// from the shared ESP, or `None` when there is none to start: VMware's own
-/// firmware finds no loader on the shared disk (T50). Says which, either way.
+/// firmware finds no loader on the shared disk. Says which, either way.
 fn boot_image(disk: &FoundDisk, approved: &[Guid]) -> Option<Vec<u8>> {
     let fallback = "The VM may stop at VMware's boot manager; pick the shared disk's loader there.";
     let Some(esp) = disk

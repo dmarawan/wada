@@ -1,6 +1,6 @@
-# Showing the VM on the desktop (T44)
+# Showing the VM on the desktop
 
-QEMU runs as the locked `wada-vm` account (T31). That account must never reach
+QEMU runs as the locked `wada-vm` account. That account must never reach
 the desktop user's session: their Wayland or X display, PipeWire, D-Bus or USB
 devices. So the VM cannot open a window or play sound itself. Instead it serves
 everything over SPICE, and the desktop user's own viewer receives each SPICE
@@ -19,7 +19,7 @@ channel as an already-connected socket.
 
 Display, pointer, keyboard, sound and USB work with Windows' built-in drivers.
 `wada prepare` stages the QXL and vioserial drivers with viostor and NetKVM
-(T45, see [windows-prepare.md](windows-prepare.md)). The SPICE agent itself
+(see [windows-prepare.md](windows-prepare.md)). The SPICE agent itself
 is a program installed inside the VM; without it Windows keeps a fixed
 resolution and has no shared clipboard.
 

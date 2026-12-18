@@ -1,4 +1,4 @@
-//! The VM's own boot disk (T50). A new VM's firmware has no boot entries,
+//! The VM's own boot disk. A new VM's firmware has no boot entries,
 //! so it only looks for the fallback loader `EFI/BOOT/BOOTX64.EFI`, which
 //! many Linux installs (Omarchy's Limine among them) do not have. Instead of
 //! adding one to the person's ESP, Wada gives the VM a second, small disk:

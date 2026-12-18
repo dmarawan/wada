@@ -1,4 +1,4 @@
-//! The PC firmware's boot entries, read through Windows (T50). Only reads:
+//! The PC firmware's boot entries, read through Windows. Only reads:
 //! Wada never writes a firmware variable. Reading them needs the
 //! administrator's SeSystemEnvironmentPrivilege, which this enables for the
 //! process alone.

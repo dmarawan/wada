@@ -1,4 +1,4 @@
-//! T48 on real Windows APIs, against the throwaway VHDX that
+//! Wada's disk admission on real Windows APIs, against the throwaway VHDX that
 //! scripts/test-windows-disk-access.ps1 builds and describes in environment
 //! variables. Never run against a real disk.
 

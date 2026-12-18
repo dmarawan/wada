@@ -1,4 +1,4 @@
-//! Read T9's receipt from the selected installation. The journal also
+//! Read the Windows preparation's receipt from the selected installation. The journal also
 //! contains intents, so check actual boot and power settings independently.
 use super::ValidatedLayout;
 use crate::{
@@ -41,7 +41,7 @@ fn verify(journal: &[u8], system: &[u8]) -> Result<(String, String)> {
     let steps = log["changes"].as_array().ok_or(Error::Incomplete)?;
     let mut sequence = steps.as_slice();
     // Each package was staged only if absent, and the guest tools only if the
-    // media had them (T45), always in this order.
+    // media had them, always in this order.
     for driver in ["Viostor", "NetKvm", "VioSerial", "Qxl"] {
         if let Some(step) = sequence.first()
             && step["Stage"]["package"]["driver"] == driver

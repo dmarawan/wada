@@ -2,7 +2,7 @@
 
 ## Decisions at a glance
 
-**T6 · Design in review.** Start with a prepared Windows guest on a Linux host.
+Start with a prepared Windows guest on a Linux host.
 The primary danger is two systems using the same partition, often because of a
 desktop automount, a hibernated OS, a stale device or a race during startup.
 
@@ -21,7 +21,7 @@ Windows → virtio-blk → unprivileged QEMU → one claimed dm device
 
 | Decision for v1 | Why it matters |
 |---|---|
-| Preserve disk size, guest offsets, GUIDs and slot numbers | Avoid breaking boot references. Replace the real ESP with T7's private one. |
+| Preserve disk size, guest offsets, GUIDs and slot numbers | Avoid breaking boot references. Replace the real ESP with a private one. |
 | Pass the assembled disk directly to QEMU | Keep a userspace server and per-write sync out of normal I/O. Propagate guest durability requests. |
 | Reject hole reads and writes | Never report a lost write as successful. Qualify guests against probe errors. |
 | Claim devices, suppress automount and recheck use | Prevent ordinary double mounts and catch stale plans before the first guest write. |
@@ -35,7 +35,7 @@ reproducible double mount on a supported setup blocks release. A hostile host ro
 hypervisor escape or dishonest storage firmware is outside the model.
 
 **Review focus.** Verify [the exact map](#worked-table), [exclusive use](#acquire-verify-run)
-and [durability](#persistence-contract-with-t8) on disposable images. The
+and [durability](#persistence-contract-with) on disposable images. The
 [hardened profile](#hardened-profile) adds protection against competing host tools
 and more precise guest I/O behavior. [Windows hosts](#windows-host-phase-2) need
 separate proof of exclusion, particularly when Windows exposes no volume to lock.
@@ -112,14 +112,14 @@ data, shared volumes, host boot/root/swap, other installations and all physical 
 Reject ambiguous dependencies, extended/mixed or hybrid layouts, dynamic disks, RAID,
 multipath, spanning volumes, overlapping kernel partitions and unsupported storage stacks.
 Never infer ownership from adjacency. Require one unambiguous installation, verified
-against native preparation records and its BCD. T18 tracks cases where today's scanner
+against native preparation records and its BCD. Several Windows installations on one disk are a case where today's scanner
 groups multiple Windows installations together. The example assumes a dedicated MSR.
 
-Require successful read-only checks and a clean system volume. In particular, T2's
+Require successful read-only checks and a clean system volume. In particular, the hibernation check's
 [`WindowsState`](../../crates/wada-core/src/ntfs.rs) must be `Clean { system_volume: true }`
 for the selected OS. Block hibernation, Fast Startup state, dirty or unknown NTFS
 (including `wake`) and opaque BitLocker until safety can be proved. Some are warnings in
-`doctor`. A diagnostic verdict alone is insufficient. Require T9 to disable hibernation
+`doctor`. A diagnostic verdict alone is insufficient. Require Windows preparation to disable hibernation
 and Fast Startup with a logged, reversible change. Reject saved VM state and host
 hibernation across a session. Never mount, repair or resize another OS's filesystem.
 
@@ -145,14 +145,14 @@ The underlying filesystem bytes, serial numbers and encryption headers stay in p
   references leave build-specific boot behavior open. Preserve both GPT IDs for the
   OS. Retaining offsets is conservative.
   Reject BIOS/MBR. A copied BCD can still refer to the old ESP or another installation.
-  T7 must validate or rebuild those references in its private copy.
+  The private ESP builder must validate or rebuild those references in its private copy.
 - **Linux, phase 2.** Keeping the data preserves filesystem UUIDs and LUKS UUIDs.
   Keeping the unique GPT GUID preserves `PARTUUID`. Check [fstab][fstab],
   [crypttab][crypttab], the initramfs and kernel command line together.
   [Kernel lookup][root] supports `root=PARTUUID=…`. Filesystem UUID resolution and
   unlocking may need the initramfs. Require all dependencies, including separate
   `/boot`, keys and root mapper, to resolve inside the view. Reject pending resume,
-  unstable device names and missing dependencies. T10 must handle native ESP references,
+  unstable device names and missing dependencies. Linux preparation must handle native ESP references,
   resume/swap and host mounts reversibly without breaking native boot. Never expose
   another partition just to satisfy a stale reference.
 
@@ -184,15 +184,15 @@ even on 512e.
 
 Use the [UEFI protective record and GPT encoding][gpt], including CHS fields,
 little-endian fields, GUID byte order and each header's own LBA. Zero every unused slot
-and all padding. Populate only retained slots and T7's ESP. Give the ESP type
+and all padding. Populate only retained slots and the private ESP. Give the ESP type
 `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`. Compute CRC32 over exactly
 the array bytes, then each header over its declared size with its CRC field cleared.
 Reparse both copies independently. Generate fresh private files every session. Never
 copy physical boot code, hidden names, stale slots or disk slack.
 
-### T7 and firmware contract
+### Private ESP and firmware contract
 
-T7 receives a validated layout, the one selected ESP slot and bounds, `L`, the new ESP
+The builder receives a validated layout, the one selected ESP slot and bounds, `L`, the new ESP
 identity, architecture and approved loader/OS identities. Place a private file over
 **exactly** the virtual interval of the original ESP. Its physical counterpart may
 remain mounted by the host. Take a consistent, read-only copy of approved guest boot
@@ -200,14 +200,14 @@ files from an authorized source, verifying the source generation before and afte
 No new mount, raw forwarding or write to the source. Abort on a changing or ambiguous
 source. Do not import host loaders, keys or unrelated BCD entries.
 
-T7 returns a fixed-length raw FAT32 **volume** (no nested partition table), matching
+It returns a fixed-length raw FAT32 **volume** (no nested partition table), matching
 sector size and valid FAT geometry, plus a manifest of length, GUIDs, FAT ID, loader
 path, boot files, hashes and source generation. Verify the [EFI filesystem rules][fat],
 free space for updates, and that the BCD resolves inside this disk. A small 512-byte
 ESP may be unsuitable for FAT32 on 4Kn. Reject insufficient space. Do not move or
 enlarge a real partition.
 
-T8 uses read-only OVMF code and a per-VM writable variable store. Seed an active
+The QEMU backend uses read-only OVMF code and a per-VM writable variable store. Seed an active
 `Boot####` in `BootOrder` with a short-form HD node (slot, start LBA, length, GPT
 unique **private ESP** GUID) and file path `\EFI\Microsoft\Boot\bootmgfw.efi`.
 [UEFI chapter 3][boot] matches the GUID and partition number. Test fresh variables
@@ -323,7 +323,7 @@ cannot undo earlier splits by QEMU or the guest. Advertise and implement FLUSH
 and FUA with correct ordering across outstanding writes. Deny trim and write-zeroes,
 fuzz the parser and stop on disconnect.
 
-### Persistence contract with T8
+### Persistence contract with the QEMU backend
 
 Use an explicit raw node over QEMU's `host_device` backend with the claimed dm
 descriptor. Disable format probing, backing chains and automatic read-only reopen.
@@ -392,7 +392,7 @@ near-native performance.
 
 ### First CI results
 
-T32's `firewall-fio` job boots one small Linux guest twice on the same 256 MiB
+The `firewall-fio` CI job boots one small Linux guest twice on the same 256 MiB
 disposable image: once on a plain loop device and once through a dm-linear map
 of that loop (the firewall's data path). It also runs the same jobs natively on
 the runner. Run of 2026-12-17 on a hosted Ubuntu runner, fio libaio with direct
@@ -557,9 +557,8 @@ a guest. Stronger mediation belongs to the hardened profile.
 ## Windows host, phase 2
 
 For a Linux guest whose partitions share a disk with Windows' data volumes,
-[windows-host-vmware.md](windows-host-vmware.md) (T47 to T50) proposes a
-generated and independently verified VMware descriptor instead of the
-rejection below. It is under review.
+[windows-host-vmware.md](windows-host-vmware.md) uses a generated and
+independently verified VMware descriptor instead of the rejection below.
 
 Choose a bounded block server. [VirtualBox's raw partition documentation][vbox]
 describes separate partitioning metadata, **all** entries visible, zeros and ignored
@@ -569,8 +568,8 @@ describe selected extents and private sectors, but a descriptor is configuration
 An incorrect offset, stale descriptor or full-drive handle can defeat it. We have no
 verified VMware guarantee for these boundaries. Reject both raw descriptor paths.
 
-Use T4's [volume and extent inventory][windows] and T5's running-system check.
-Resolve T16 first. Compare [disk partition layout][win-layout] with volume
+Use the Windows scanner's [volume and extent inventory][windows] and its
+running-system check. First decide which Windows volumes really use a partition. Compare [disk partition layout][win-layout] with volume
 enumeration. Exclude all host system, boot, pagefile and recovery storage. A
 partition, a Windows volume and a drive letter are three different things.
 
@@ -677,34 +676,12 @@ the address-space checks.
   loops reject writes without interfering with flushes on each distribution kernel?
   If probes fail, evaluate the filter before supporting that guest.
 - Can early rules and claims stop ordinary automounts across crash recovery on all
-  three distributions, including userspace filesystems and stacked host roots (T17)?
+  three distributions, including userspace filesystems and stacked host roots?
 - Which filesystems, controllers, guest drivers and QEMU builds pass crash testing
   with asynchronous I/O? What do the native and VM benchmarks show?
 - Without a Windows volume, can a partition handle exclude WSL, raw opens and
-  other VMs (T16), or is a filter driver required? Which backend provides a safe
+  other VMs, or is a filter driver required? Which backend provides a safe
   transport? Keep phase 2 read-only until resolved.
-
-## Proposed implementation tasks for TASKS.md
-
-Add these to the board after human design review. **review** requires a person before
-merge. Keep T6 in progress through the Linux firewall work (steps 1–7). Use fixture
-manifests until T7 is available. Step 8 belongs with T8 after T6 and T7.
-Steps 9–10 are for phase 2. Steps 11–12 are separate hardening work.
-
-| Order | Deliverable and exit condition |
-|---|---|
-| 1 | Validate both GPTs, sector geometry and kernel extents read-only. Reject ambiguous ownership, including T17/T18 cases. |
-| 2 | Build the pure interval planner and in-memory GPT encoder. Prove coverage, identity and bounds with property tests. |
-| 3 | **review** Build the disposable loop/dm CI harness and independent byte oracle with cleanup checks. |
-| 4 | **review** Implement private metadata files and the T7 manifest validator. Verify size, IDs and BCD on images. |
-| 5 | **review** Add the polkit service, durable session registry and early automount rules. Pass competing-mount tests. |
-| 6 | **review** Create and verify the Linux mapping on fixtures. Prove claims, final revalidation and teardown under faults. |
-| 7 | **review** Pass the claimed dm descriptor to QEMU. Verify read-only GPTs, async I/O, the byte oracle and flush boundaries. |
-| 8 | **review** Integrate T7/T8/T9 and supervise shutdown and recovery. Pass OVMF boot, crash and servicing tests and publish fio results. |
-| 9 | **review** Test Windows volume locks and transport on disposable images with T16. Document unsupported configurations. |
-| 10 | **review** Implement the Windows volume adapter and verify Linux guest handoff with T10 against the same oracle. |
-| 11 | **review** Prototype the optional NBD filter. Test boundary rejection, fault handling and measured overhead. |
-| 12 | **review** Add optional mandatory access policy and test raw writers, containers and competing dm managers. |
 
 [reader]: ../../crates/wada-core/src/gpt.rs
 [linux]: ../../crates/wada-core/src/host/linux.rs

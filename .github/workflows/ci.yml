@@ -119,7 +119,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-system-modules-spice ovmf swtpm mtools clang lld
           sudo apt-get install -y passt
-          # T46 needs passt from 2025-04-15 or later (loopback resolver with --no-map-gw).
+          # The guest network tests need passt from 2025-04-15 or later (loopback resolver with --no-map-gw).
           test "$(dpkg-query -W -f '${Version}' passt | sed -n 's/^0\.0~git\([0-9]\{8\}\).*/\1/p')" -ge 20250415
       - name: Boot the descriptor-backed image twice without privileges
         run: cargo test --locked -p wada-core --lib host::qemu::tests::boot_ovmf -- --ignored --exact --nocapture
@@ -337,7 +337,7 @@ jobs:
           Get-DiskImage -ImagePath (Join-Path $env:WADA_BCD_WORK 'gpt.vhdx') -ErrorAction SilentlyContinue | Format-List Attached
           exit 0
 
-  # T48: what Windows enforces on a disk shared with a Linux guest, on a
+  # What Windows enforces on a disk shared with a Linux guest, on a
   # throwaway VHDX: raw writes into mounted NTFS volumes refused, Linux
   # partitions writable, the ESP lockable. Never touches a real disk.
   windows-disk-access:
@@ -389,7 +389,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs dmsetup util-linux udev jq qemu-system-x86 qemu-system-modules-spice swtpm ovmf clang lld mtools strace
           sudo apt-get install -y passt
-          # T46 needs passt from 2025-04-15 or later (loopback resolver with --no-map-gw).
+          # The guest network tests need passt from 2025-04-15 or later (loopback resolver with --no-map-gw).
           test "$(dpkg-query -W -f '${Version}' passt | sed -n 's/^0\.0~git\([0-9]\{8\}\).*/\1/p')" -ge 20250415
           sudo modprobe loop
           sudo modprobe dm_mod

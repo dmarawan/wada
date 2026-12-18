@@ -161,7 +161,7 @@ fn scanned_disk<'a>(scan: &'a Scan, path: &str) -> Result<&'a DiskScan, Rejectio
 
 /// Accept the running system only when Wada can name the one partition it
 /// lives on and every device in between: `/` mounted from the partition
-/// itself, or from a single LUKS mapping of it (T37). LVM, RAID, several
+/// itself, or from a single LUKS mapping of it. LVM, RAID, several
 /// partitions or any other layer stay refused, since part of them could be
 /// on the guest's disk without Wada seeing it.
 fn check_root(scan: &Scan, kernel: &KernelDisk) -> Result<(), Rejection> {

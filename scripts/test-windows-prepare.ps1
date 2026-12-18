@@ -49,7 +49,7 @@ try {
     if ($LASTEXITCODE) { throw 'Apply failed' }
     $applied = Snapshot
     $added = @($applied.Packages | Where-Object { $_ -notin $before.Packages })
-    # T45: the display guest tools are staged too when the media has them,
+    # The display guest tools are staged too when the media has them,
     # and the stable virtio-win media does.
     $expected = 'viostor', 'netkvm', 'vioser', 'qxldod'
     $missing = @($expected | Where-Object { $name = $_; !($added -match "\\$name\.inf\|") })

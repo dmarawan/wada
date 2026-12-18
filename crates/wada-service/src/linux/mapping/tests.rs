@@ -11,7 +11,7 @@ use wada_core::{
 #[path = "../../../../wada-core/tests/dm/mod.rs"]
 #[allow(
     dead_code,
-    reason = "share T27's source guard and oracle, replacing its dm loader"
+    reason = "share the harness's source guard and oracle, replacing its dm loader"
 )]
 mod fixture;
 
@@ -488,7 +488,7 @@ fn clean_and_crash(
         ensure!(fs::read(vm.join("proof"))? == b"WADA-OVMF-DISK");
         fs::remove_file(vm.join("proof"))?;
         prior = Some(seal(&vm)?);
-        eprintln!("T7 private ESP boot {count} and QMP guest shutdown verified");
+        eprintln!("private ESP boot {count} and QMP guest shutdown verified");
     }
     ensure!(
         Worker::spawn(

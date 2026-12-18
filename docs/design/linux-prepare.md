@@ -72,7 +72,7 @@ private copy with a new partition GUID and a new FAT volume ID.
   sets `QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1` only when
   `systemd-detect-virt --vm` says `vmware`. GPU clients fail on VMware's
   vmwgfx under Hyprland and Omarchy's desktop stays black
-  ([T50](windows-host-vmware.md#the-linux-guest-t50)); the native boot and
+  ([the Linux guest](windows-host-vmware.md#the-linux-guest)); the native boot and
   other VMs keep the GPU. greetd and login shells read `/etc/profile.d`.
 - Then `systemctl daemon-reload` (fstab and the drop-ins), then the
   initramfs generator if a drop-in for it was written.
@@ -92,8 +92,9 @@ is and not recorded. A file of that name with other contents is refused.
   root filesystem while changing `/usr/lib/modules`, and the native boot
   would load the old kernel without its modules. When the kernels are
   elsewhere, the plan suggests `--guard` for the ESP mount. Solving this
-  (a private ESP for the Linux guest like T7, and blocking or redirecting
-  kernel and initramfs updates while running as a VM) is task T42.
+  (a private ESP for the Linux guest like the Windows guest's, and blocking
+  or redirecting kernel and initramfs updates while running as a VM) is
+  still open.
 - **Hibernation.** If the Linux can resume (`resume=` on the kernel command
   line, in `/etc/kernel/cmdline` or `/etc/default/grub`, mkinitcpio's
   `resume` hook, Debian's `RESUME=`, or `/sys/power/resume` other than
@@ -132,7 +133,7 @@ exists.
   The tests use fake system trees in temporary directories and only record
   the commands; mkinitcpio, dracut, update-initramfs and systemctl have not
   been run by Wada's tests.
-- Booting a Linux whose kernels are on the ESP is blocked on T42.
+- Booting a Linux whose kernels are on the ESP is not supported yet.
 - initramfs-tools with `MODULES=dep` or `list` is refused, not fixed.
 - Only systemd systems, a UTF-8 `/etc/fstab`, and option fields without
   quotes are handled. Units are looked for in `/usr/lib/systemd/system`,

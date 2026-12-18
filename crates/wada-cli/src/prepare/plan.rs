@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 pub enum Driver {
     Viostor,
     NetKvm,
-    /// virtio-serial, which carries the SPICE agent's clipboard and resizing (T45).
+    /// virtio-serial, which carries the SPICE agent's clipboard and resizing.
     VioSerial,
-    /// The QXL display driver, for resolutions that follow the window (T45).
+    /// The QXL display driver, for resolutions that follow the window.
     Qxl,
 }
 

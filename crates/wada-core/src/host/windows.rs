@@ -401,7 +401,7 @@ fn with_context(err: io::Error, volume: &str) -> io::Error {
     io::Error::new(err.kind(), format!("volume {volume}: {err}"))
 }
 
-// T48: a disk shared with a Linux guest. See docs/design/windows-host-vmware.md.
+// A disk shared with a Linux guest. See docs/design/windows-host-vmware.md.
 
 /// How an enrollment names its disk. Drive numbers change between boots.
 #[derive(Debug, Clone, PartialEq, Eq)]

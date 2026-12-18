@@ -1,6 +1,6 @@
-//! Administrator enrollment (T43). `sudo wada enroll` runs this as
+//! Administrator enrollment. `sudo wada enroll` runs this as
 //! `/usr/libexec/wada-service --enroll`, outside the socket service. It
-//! builds the private ESP with T7 and writes the record that
+//! builds the private ESP and writes the record that
 //! [`survey::enroll`] reads. Then it runs the same survey a launch runs, so a
 //! record the service would refuse is never left behind. It only reads the
 //! disk: nothing here writes to a partition.
@@ -270,7 +270,7 @@ pub fn enroll(args: &[OsString]) -> Result<()> {
     };
     let scan = survey::scan(&mut source, &kernel, None)?;
     let layout = validate(&mut source, &kernel, &scan, &installation)?;
-    // Refuse before writing anything if T9's preparation is missing.
+    // Refuse before writing anything if the Windows preparation is missing.
     let prepare_sha256 = wada_core::firewall::prepared::fingerprint(&mut source, &layout)?;
     let seed = random::<36>()?;
     let id = hex(&seed[..16]);

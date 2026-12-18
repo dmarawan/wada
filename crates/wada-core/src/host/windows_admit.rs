@@ -1,4 +1,4 @@
-//! T48: whether a Linux guest may have some partitions of a disk that Windows
+//! Whether a Linux guest may have some partitions of a disk that Windows
 //! also uses, from what Windows reports, and which volumes Wada must lock for
 //! the session. Nothing here calls Windows, so it is tested on every platform.
 //! See docs/design/windows-host-vmware.md.

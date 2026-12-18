@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the T46 guest network probe (wada-core host::qemu::net_tests) as the VM
+# Runs the guest network probe (wada-core host::qemu::net_tests) as the VM
 # account, under the [Service] sandbox settings of the shipped wada.service.
 # Usage: sudo scripts/test-guest-network.sh <wada-core test binary>
 set -euo pipefail

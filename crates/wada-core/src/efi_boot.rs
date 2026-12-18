@@ -1,5 +1,5 @@
 //! The PC firmware's boot entries (UEFI `Boot####` load options), parsed
-//! from the bytes the firmware stores (T50). Wada reads them to learn which
+//! from the bytes the firmware stores. Wada reads them to learn which
 //! bootloader the PC starts natively from a shared ESP, so the VM can start
 //! the same one. Pure parsing: every platform tests it.
 

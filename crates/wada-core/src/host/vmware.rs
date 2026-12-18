@@ -1,5 +1,5 @@
-//! VMware Workstation as the engine for a Linux guest on a Windows host
-//! (T49): the `.vmx` Wada writes, and how it reads `vmrun`. Pure text, so
+//! VMware Workstation as the engine for a Linux guest on a Windows host:
+//! the `.vmx` Wada writes, and how it reads `vmrun`. Pure text, so
 //! every platform tests it. See docs/design/windows-host-vmware.md.
 
 use std::fmt::Write as _;

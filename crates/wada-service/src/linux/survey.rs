@@ -33,12 +33,12 @@ pub struct Enrollment {
     pub(super) volume_id: u32,
     pub(super) source_generation: String,
     pub(super) prepare_sha256: String,
-    /// The VM's size, chosen at enrollment (T44).
+    /// The VM's size, chosen at enrollment.
     #[serde(default = "default_memory")]
     pub(super) memory_mib: u32,
     #[serde(default = "default_vcpus")]
     pub(super) vcpus: u8,
-    /// What the guest can reach (T46).
+    /// What the guest can reach.
     #[serde(default)]
     pub(super) network: Network,
 }
@@ -190,7 +190,7 @@ pub(super) fn dev(n: u64) -> Device {
 }
 
 pub(super) fn scan(file: &mut File, kernel: &KernelDisk, claimed: Option<&str>) -> Result<Scan> {
-    // Only read this enrolled disk. T37 checks the host root separately.
+    // Only read this enrolled disk. The host root is checked separately.
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
     let devnum_of = |path: &Path| {
         let m = fs::metadata(path).ok()?;
@@ -200,7 +200,7 @@ pub(super) fn scan(file: &mut File, kernel: &KernelDisk, claimed: Option<&str>) 
     };
     let running_system = linux::root_partitions(Path::new("/sys"), &mountinfo, devnum_of);
     // The root's own disk is not scanned here: the firewall accepts a root
-    // on another disk from its sysfs chain alone (T37).
+    // on another disk from its sysfs chain alone.
     let root = linux::root_stack(Path::new("/sys"), &mountinfo, devnum_of);
     let mounts = linux::parse_mountinfo(&mountinfo);
     let mut disk = scan_disk(file, kernel.path.clone(), &[kernel.geometry.logical]);

@@ -65,7 +65,7 @@ impl Case {
 }
 
 /// A volume made by mkfs and mtools, a layout whose ESP has its length, and
-/// the manifest T7 would write for it.
+/// the manifest the builder would write for it.
 fn case(dir: &Path, sector: u64, mib: u64, content: &[(String, Vec<u8>)]) -> Option<Case> {
     let tool_files: Vec<(String, &[u8])> = content
         .iter()
@@ -294,7 +294,7 @@ fn checks_the_bcd_of_a_windows_esp() {
         ),
         "{e}"
     );
-    // Repointed the way T7 does, it passes.
+    // Repointed the way the builder does, it passes.
     let mut repointed = copied;
     assert_eq!(
         crate::bcd::repoint_partition(&mut repointed, real_esp, private_guid()).unwrap(),

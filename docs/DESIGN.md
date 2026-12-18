@@ -62,7 +62,7 @@ from inside that OS while it runs natively. Every change is logged and can be un
 ## Known hard problems
 
 - **BitLocker** seals its key to the real TPM, so in a VM Windows asks for the recovery key every
-  time. For now Wada warns about it; a better answer needs research (T12).
+  time. For now Wada warns about it; a better answer needs research.
 - **Graphics on Windows hosts:** consumer Windows cannot pass a GPU through to a Linux VM.
   VMware's 3D driver gives Linux guests OpenGL 4.3, which is fine for desktop use, not for games.
 - **Graphics on Linux hosts:** virtio-gpu is enough for desktop use. Near-native Windows graphics

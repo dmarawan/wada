@@ -1,4 +1,4 @@
-# Guest network (T46)
+# Guest network
 
 Each enrollment chooses what the VM can reach. `wada start` shows the choice
 in the plan the user confirms, and `sudo wada enroll --network NAME` sets it.
@@ -9,7 +9,7 @@ in the plan the user confirms, and `sudo wada enroll --network NAME` sets it.
 | `internet-and-host` | That, and services that listen only on the host's loopback, at 10.0.2.2 | QEMU user networking (`-netdev user`) |
 | `none` | Nothing: the VM has no network adapter | |
 
-Before T46 the guest had a restricted user-mode adapter that reached
+Before this, the guest had a restricted user-mode adapter that reached
 nothing outside it.
 
 ## The default: passt

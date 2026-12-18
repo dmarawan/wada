@@ -1,4 +1,4 @@
-# T49 probe, informational only: which states of a Windows ESP volume let
+# Probe, informational only: which states of a Windows ESP volume let
 # another process write the ESP through \\.\PhysicalDriveN, the way VMware
 # does, and with which error the others fail. Prompted by a real run where
 # the guest's first write to the ESP's boot sector failed with "The device is

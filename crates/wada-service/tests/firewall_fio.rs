@@ -3,7 +3,7 @@
 //! receives an installation. The VM has no network or host filesystem share.
 #![cfg(target_os = "linux")]
 #[path = "../../wada-core/tests/dm/mod.rs"]
-#[allow(dead_code, reason = "only use T27's owned loop and map guards")]
+#[allow(dead_code, reason = "only use the harness's owned loop and map guards")]
 mod fixture;
 use anyhow::{Context, Result, ensure};
 use std::fs::{self, File};

@@ -1,4 +1,4 @@
-# Linux guest on a Windows host with VMware Workstation (T47 to T50)
+# Linux guest on a Windows host with VMware Workstation
 
 Status: proposed, **review**. This replaces, for this layout, the phase 2
 plan in [partition-firewall.md](partition-firewall.md#windows-host-phase-2),
@@ -22,13 +22,13 @@ ESP on the hard disk is Linux's own: Windows boots from its own ESP on the SSD.
 ## Why VMware Workstation
 
 Omarchy's desktop (Hyprland) needs 3D to be smooth. Of the engines on a
-Windows host (T40's choice), only VMware gives a Linux guest 3D
+Windows host, only VMware gives a Linux guest 3D
 acceleration (vmwgfx). Hyper-V and QEMU with WHPX leave it on software
 rendering. VMware Workstation is free for personal use and works on Windows
 Home and Pro. The cost: a separate, closed-source install, and slower runs
 when Hyper-V or Memory integrity is on, because VMware then runs on Hyper-V.
 
-## The disk the guest sees (T47)
+## The disk the guest sees
 
 Wada writes a VMware descriptor (`createType="partitionedDevice"`) from the
 strict GPT read of the disk (`firewall::vmdk`), in the shape VMware itself
@@ -42,7 +42,7 @@ writes for "use individual partitions":
 | After the last usable LBA (backup GPT) | file: a copy of the disk's own sectors | read-only |
 
 The first design gave the guest a private GPT that listed only partitions 3
-and 4. VMware refused it on the first run (T49): it compares its copy of the
+and 4. VMware refused it on the first run: it compares its copy of the
 partition table with the disk and stops with "The partition table on the
 physical disk has changed since the disk was created". A descriptor
 VMware's own wizard made for the same throwaway VHDX showed the shape above:
@@ -89,7 +89,7 @@ which UEFI ignores too, and accepts `0xFFFFFFFF` as well as the exact
 size. A boot flag, any type other than `0xEE`, a start other than LBA 1 and
 any second record (a hybrid MBR) are still refused.
 
-## What Windows enforces (T48)
+## What Windows enforces
 
 `scripts/test-windows-disk-access.ps1` (CI: `windows-disk-access`) builds a
 throwaway VHDX with this layout and checks, through `\\.\PhysicalDriveN` as
@@ -176,7 +176,7 @@ Windows calls). The boot partition's volume comes from
 device name; admission fails if it cannot be found. After locking, the GPT
 is read again and must equal the first read.
 
-## Starting the VM (T49)
+## Starting the VM
 
 Wada writes a per-session VM folder, readable but not writable by the user:
 the `.vmx`, the descriptor and the two private files. The VM has UEFI
@@ -187,10 +187,10 @@ corrupt the disk when the host or the native boot touches it). Raw disks need
 administrator rights. Wada starts the VM with `vmrun` and keeps the volume
 locks until it exits.
 
-Before the real disk, T49 runs the whole flow against a VHDX that copies the
+Before the real disk, a test run goes through the whole flow against a VHDX that copies the
 layout, on the person's own machine, since CI has no VMware.
 
-### What T49 does
+### What the test run does
 
 From an elevated terminal:
 
@@ -268,8 +268,8 @@ Then on the person's real disk (partitions 3 and 4 of disk 0):
 |---|---|---|
 | 4 | No boot entry; Limine booted from the firmware's file browser, LUKS unlocked, then the guest's first write, the ESP's boot sector when mounting `/boot`, failed with "The device is not ready" | The ESP volume had been left offline, by what is unknown; it stayed online through run 5. `wada start` now brings exposed volumes back online after the confirmation, and warns if one is offline when the VM stops |
 | 5 | Second `wada start` refused: VMware writes an empty `wada.vmsd` at every power-on | `.vmsd` is no longer leftover state |
-| 6 | Omarchy booted to its desktop session; consoles and login work. Omarchy's Hyprland shows black (pointer only, "Cannot commit when a page-flip is awaiting"), plain Hyprland with no config draws normally | Found in T50: Omarchy's Quickshell shell and other GPU clients fail on vmwgfx (`wl_surface.attach` invalid arguments, then no EGL surface), and its startup cover stays up. With `QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1` the desktop, launcher and terminal work |
-| 7 | The build from CI run 50316012820 (boot disk, virtual hardware 21, one-click start, `wada prepare`'s Hyprland fix): the person reports it works | |
+| 6 | Omarchy booted to its desktop session; consoles and login work. Omarchy's Hyprland shows black (pointer only, "Cannot commit when a page-flip is awaiting"), plain Hyprland with no config draws normally | Omarchy's Quickshell shell and other GPU clients fail on vmwgfx (`wl_surface.attach` invalid arguments, then no EGL surface), and its startup cover stays up. With `QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1` the desktop, launcher and terminal work |
+| 7 | The build with the boot disk, virtual hardware 21, one-click start, and `wada prepare`'s Hyprland fix: it works | |
 
 Still open:
 
@@ -278,9 +278,9 @@ Still open:
   partition table after the VM stops. The disk stays guarded: VMware, not
   Wada, holds the volume locks.
 
-## The Linux guest (T50)
+## The Linux guest
 
-T10 already adds `nofail` to the NTFS mounts of D: and E:, which the guest
+Linux preparation already adds `nofail` to the NTFS mounts of D: and E:, which the guest
 cannot read. Still to check:
 
 - Boot: a new VM has empty firmware boot entries, so VMware's firmware
@@ -309,18 +309,18 @@ cannot read. Still to check:
 - The guest's clock: VMware gives the guest's RTC as local time by default,
   so the `.vmx` sets `rtc.diffFromUTC = "0"`: Omarchy keeps the RTC in UTC.
 - Kernel updates inside the VM write the real ESP, the same one the native
-  boot uses, so both stay consistent. The private ESP problem (T42) does not
+  boot uses, so both stay consistent. The private ESP problem does not
   arise with this layout.
 - Omarchy's Hyprland session draws nothing on vmwgfx (run 6): its GPU
   clients fail there. `wada prepare` on Linux adds
   `/etc/profile.d/wada-vmware.sh` when Hyprland is installed, recorded and
   undoable, which sets `QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1`
   only when `systemd-detect-virt --vm` says `vmware`, so the native session
-  keeps the GPU. A fix on the GPU path (T51) would replace it.
+  keeps the GPU. A fix on the GPU path would replace it.
 - open-vm-tools for clipboard and resizing, optional.
 - Shut Omarchy down fully, never hibernate, before booting it in the VM.
 
-## One-click start (T53)
+## One-click start
 
 `wada shortcut [id] [--full-screen]`, run as administrator, puts
 `Linux (Wada).lnk` on the desktop:
@@ -348,7 +348,7 @@ warning.
 (power on full screen, close the tab at power off), since `vmrun` has no
 full screen, then waits up to two minutes for `vmrun list` to show it.
 
-## Graphics (T51)
+## Graphics
 
 VMware Workstation has no GPU passthrough. The guest's graphics go through
 VMware's SVGA device: Mesa's `svga` driver in the guest, DirectX 11 on the
@@ -369,7 +369,7 @@ What Wada does:
   disconnect with "invalid arguments for wl_surface.attach", which libwayland
   raises when a request names an object the compositor does not have, here
   most likely a buffer whose dmabuf Hyprland could not import. Until the
-  cause is found, the guest runs them with software rendering (T50).
+  cause is found, the guest runs them with software rendering.
 
 ## Threat model and open questions
 
@@ -381,6 +381,3 @@ What Wada does:
   descriptor with no backing for holes, and Windows refusing raw writes into
   mounted volumes. Software that opens the physical drive itself (another
   VM, `wsl --mount`, disk tools) is outside both.
-- Relation to the open tasks: T33's VHDX tests become T48; T34's volume
-  adapter becomes the descriptor; T40's choice is VMware. They stay open for
-  layouts this does not cover.

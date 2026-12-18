@@ -1,4 +1,4 @@
-//! Checks the private ESP that T7 builds against its manifest before a VM may
+//! Checks the private ESP Wada built against its manifest before a VM may
 //! boot from it. The volume replaces the real ESP at exactly the same offset and
 //! length, so the check is about size, geometry, identity and contents.
 //! For Windows, the BCD's device references must also resolve inside the
@@ -19,7 +19,7 @@ use crate::gpt::read_at;
 mod build;
 pub use build::{BuildError, build_esp};
 
-/// Where the Windows boot manager lives on an ESP. T8's boot entry names it.
+/// Where the Windows boot manager lives on an ESP. The VM's boot entry names it.
 pub const WINDOWS_LOADER: &str = r"\EFI\Microsoft\Boot\bootmgfw.efi";
 
 /// The BCD store the Windows boot manager reads from its own ESP.
@@ -29,7 +29,7 @@ pub const WINDOWS_BCD: &str = r"\EFI\Microsoft\Boot\BCD";
 /// replaces boot files of a few MiB each; this leaves room for several.
 pub const MIN_FREE_BYTES: u64 = 16 << 20;
 
-/// What T7 says it built.
+/// What the ESP builder says it built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     /// Bytes in the volume: exactly the real ESP's length.
@@ -44,7 +44,7 @@ pub struct Manifest {
     pub loader: String,
     /// Every regular file in the volume, with its SHA-256.
     pub files: Vec<ManifestFile>,
-    /// Which state of the source the files were copied from, as T7 recorded it.
+    /// Which state of the source the files were copied from, as the builder recorded it.
     pub source_generation: String,
 }
 

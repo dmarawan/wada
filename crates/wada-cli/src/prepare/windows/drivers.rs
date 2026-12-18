@@ -1,5 +1,5 @@
 //! Stage only the requested packages: the two boot-critical drivers and the
-//! display guest tools (T45). SetupAPI owns the Driver Store and the PnP
+//! display guest tools. SetupAPI owns the Driver Store and the PnP
 //! database, including the matching PCI IDs.
 use std::ffi::OsString;
 use std::fs;

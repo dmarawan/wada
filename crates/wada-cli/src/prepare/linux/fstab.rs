@@ -172,12 +172,12 @@ pub fn boot(root: &Path) -> Result<Boot> {
     for target in vfat {
         if kernel_images(&at(root, &target)?, 3) {
             boot.warnings.push(format!(
-                "Your kernels and initramfs images are on the FAT partition (EFI system partition) at {target}. The VM sees a private copy of the ESP with a new UUID, not this partition, so Wada leaves this mount alone: the VM stops in emergency mode rather than running with an empty {target}, where a kernel update would land in the wrong place and break the native boot. Booting this Linux in Wada's VM is not supported yet (task T42). Never update the kernel while it runs as a VM."
+                "Your kernels and initramfs images are on the FAT partition (EFI system partition) at {target}. The VM sees a private copy of the ESP with a new UUID, not this partition, so Wada leaves this mount alone: the VM stops in emergency mode rather than running with an empty {target}, where a kernel update would land in the wrong place and break the native boot. Booting this Linux in Wada's VM is not supported yet. Never update the kernel while it runs as a VM."
             ));
             boot.kernel_mounts.push(target);
         } else {
             boot.warnings.push(format!(
-                "The EFI system partition is mounted at {target}. The VM sees a private copy with a new UUID, so this mount fails there and the boot stops in emergency mode (task T42). Your kernels are elsewhere, so you may add --guard {target}; then do not install boot loader updates while running as a VM."
+                "The EFI system partition is mounted at {target}. The VM sees a private copy with a new UUID, so this mount fails there and the boot stops in emergency mode. Your kernels are elsewhere, so you may add --guard {target}; then do not install boot loader updates while running as a VM."
             ));
         }
     }

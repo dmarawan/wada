@@ -107,7 +107,7 @@ pub enum PlanError {
 }
 
 /// Require explicit approval for the entire recorded boot set. The physical
-/// ESP is never approvable. T7 supplies the private FAT volume separately.
+/// ESP is never approvable. The private FAT volume is supplied separately.
 pub fn plan(
     layout: &ValidatedLayout,
     approved: &[Guid],

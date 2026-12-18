@@ -1,4 +1,4 @@
-# T49, first run with VMware: on your own Windows, before your real disk.
+# First run with VMware: on your own Windows, before your real disk.
 #
 # Builds a throwaway 1 GiB VHDX laid out like your Linux disk (two Windows
 # data partitions, an ESP and a Linux partition, all empty and unformatted),

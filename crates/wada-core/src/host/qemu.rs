@@ -62,7 +62,7 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
-/// T7's private ESP, in the guest's logical blocks.
+/// The private ESP, in the guest's logical blocks.
 #[derive(Debug, Clone, Copy)]
 pub struct BootTarget {
     pub slot: u32,
@@ -71,7 +71,7 @@ pub struct BootTarget {
     pub guid: Guid,
 }
 
-/// What the guest can reach (T46), chosen at enrollment.
+/// What the guest can reach, chosen at enrollment.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Network {
@@ -341,7 +341,7 @@ impl Config {
     /// Provision a new private VM in an empty directory and start it paused.
     /// Only the unprivileged supervisor may call this after confirmation,
     /// with a duplicate of a claimed firewall descriptor. The caller retains
-    /// the claim. Restart/recovery of guest-modified state belongs to T32.
+    /// the claim. Restart and recovery of guest-modified state are the supervisor's job.
     pub fn reopen_paused(self, dir: &PrivateDir, disk: &File, tpm_dir: &File) -> Result<Vm, Error> {
         unprivileged()?;
         #[cfg(feature = "claimed-fixture")]

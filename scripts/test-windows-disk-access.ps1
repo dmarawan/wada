@@ -1,4 +1,4 @@
-# T48: what Windows itself enforces on a disk shared with a Linux guest.
+# What Windows itself enforces on a disk shared with a Linux guest.
 # Builds a throwaway VHDX laid out like a real dual-boot data disk: two NTFS
 # data volumes with drive letters, a Linux ESP and an unformatted Linux
 # partition. Then, through \\.\PhysicalDriveN, the way VMware opens a disk:
@@ -194,7 +194,7 @@ try {
     if ($lock) { $lock.Dispose(); $lock = $null }
     if ($handle) { $handle.Dispose(); $handle = $null }
 
-    # Wada's own admission (T48) on the same disk, through Rust.
+    # Wada's own admission on the same disk, through Rust.
     $env:WADA_TEST_DISK_NUMBER = "$number"
     $env:WADA_TEST_DISK_GUID = $disk.Guid
     $env:WADA_TEST_DISK_BYTES = "$($disk.Size)"
@@ -204,7 +204,7 @@ try {
     cargo test --locked -p wada-core --lib host::windows::shared_disk_tests -- --ignored --exact host::windows::shared_disk_tests::admits_the_throwaway_shared_disk --nocapture | Out-Host
     if ($LASTEXITCODE -ne 0) { $failures += "Wada's admission test failed" }
 
-    # wada enroll and wada start (T49) on the same disk, with a stand-in for
+    # wada enroll and wada start on the same disk, with a stand-in for
     # vmrun that reports the VM running once, then stopped.
     $fake = Join-Path $work 'vmrun.cmd'
     Set-Content -LiteralPath $fake -Encoding ascii -Value @'

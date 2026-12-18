@@ -1,4 +1,4 @@
-//! `wada enroll`, `wada start`, `wada status` and `wada stop` (T43): the only
+//! `wada enroll`, `wada start`, `wada status` and `wada stop`: the only
 //! way a person reaches the Linux firewall service. Enrollment runs the
 //! service binary as root; starting talks to the service's socket, shows the
 //! whole plan and asks before anything is staged.
@@ -64,7 +64,7 @@ pub struct EnrollOptions {
 }
 
 /// MiB from "8G", "8g", "6144M" or a plain number of MiB.
-/// The service's network name, as the plan shows it (T46).
+/// The service's network name, as the plan shows it.
 fn network(name: &Value) -> &'static str {
     match name.as_str() {
         Some("internet") => "internet and LAN, not this computer's local-only services",

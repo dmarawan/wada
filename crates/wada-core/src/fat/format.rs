@@ -1,4 +1,5 @@
-//! Writes a fresh FAT32 volume in memory: the private ESP that T7 builds.
+//! Writes a fresh FAT32 volume in memory: such as the private ESP Wada builds
+//! for a Windows guest.
 //!
 //! The layout follows Microsoft's FAT specification (fatgen103): 32 reserved
 //! sectors with FSInfo at sector 1 and a backup boot sector at 6, two FATs,

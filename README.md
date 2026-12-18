@@ -9,7 +9,8 @@ regions that all share one boundary. Here two systems share one disk, and the bo
 them is the part that must never break.
 
 > **Early work.** Wada can look at your disks and tell you whether this is possible on your
-> machine. It cannot boot anything yet. See [the roadmap](docs/DESIGN.md#roadmap).
+> machine, and it boots the other system in the setups below. Expect rough edges. See
+> [the roadmap](docs/DESIGN.md#roadmap).
 
 ## Safety first
 
@@ -17,9 +18,8 @@ Running one installation from two places is how disks get corrupted, so Wada's r
 partition is only ever used by one running system at a time:
 
 - `wada doctor` only reads. It never mounts, repairs or writes to anything.
-- When booting arrives, the VM will only see the other system's own partitions (the
-  _partition firewall_), and Wada will refuse to boot a system that is mounted, hibernated or
-  already running.
+- The VM only sees the other system's own partitions (the _partition firewall_), and Wada
+  refuses to boot a system that is mounted, hibernated or already running.
 
 ## Try it
 
@@ -44,8 +44,8 @@ scripts/make-test-image.sh /tmp/dual.img
 
 | Direction | Scan (`doctor`) | Boot |
 |---|---|---|
-| Linux host → Windows guest | Yes | Planned (phase 1) |
-| Windows host → Linux guest | Yes, not yet tested on real Windows hardware | Planned (phase 2) |
+| Linux host → Windows guest | Yes | QEMU/KVM, tested on disk images in CI |
+| Windows host → Linux guest | Yes | VMware Workstation, working on a real dual boot |
 
 ## Contributing
 

@@ -236,7 +236,7 @@ impl Oracle {
     }
 }
 
-// T31 supplies a bootable FAT image in place of the patterned private
+// The QEMU tests supply a bootable FAT image in place of the patterned private
 // file. Positions still come exclusively from the independent source GPT.
 #[allow(dead_code, reason = "used by the service's claimed-device fixture")]
 impl Oracle {

@@ -8,7 +8,7 @@
 SHA-256: `333f7a69379b1f47e019be215885cdc078b9edd6e9255cbe2f706d6c5ec0ef06`
 
 Wada puts it on a small read-only disk of its own that a Linux guest on a
-Windows host boots first (T50); it only chainloads the bootloader the PC's
+Windows host boots first; it only chainloads the bootloader the PC's
 firmware starts natively. A test checks the hash above.
 
 To update: download `BOOTX64.EFI` and `LICENSE` from the newest

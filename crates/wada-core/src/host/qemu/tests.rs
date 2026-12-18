@@ -269,7 +269,7 @@ fn boot_ovmf() -> Result<()> {
         if boot == 1 {
             fs::remove_file(state.join("proof"))?;
             // Only the known disposable guest may reuse its own variables
-            // without a T32 recovery decision. Never expose this bypass.
+            // without a recovery decision. Never expose this bypass.
             let config = Config {
                 network: Network::InternetAndHost,
                 ..CONFIG

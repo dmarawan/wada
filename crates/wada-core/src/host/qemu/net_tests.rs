@@ -1,4 +1,4 @@
-//! T46: what a guest on Wada's passt can reach. A minimal guest speaks
+//! What a guest on Wada's passt can reach. A minimal guest speaks
 //! Ethernet frames over the same kind of connected socket QEMU uses (each
 //! frame after a 4-byte big-endian length) to passt started with
 //! `passt_args`. CI runs this under the service unit's own sandbox settings,

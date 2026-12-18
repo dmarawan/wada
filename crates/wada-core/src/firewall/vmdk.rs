@@ -1,4 +1,4 @@
-//! T47: a VMware Workstation disk that gives a Linux guest only its own
+//! A VMware Workstation disk that gives a Linux guest only its own
 //! partitions of a physical disk shared with Windows' data drives.
 //!
 //! The descriptor maps every guest sector to exactly one of:
