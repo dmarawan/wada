@@ -647,6 +647,8 @@ jobs:
           for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.2; done
           WAYLAND_DISPLAY=wayland-1 WADA_TEST_OUTPUT=HEADLESS-1 \
             cargo test --locked -p wada-display compositor_round_trip -- --ignored --nocapture
+      - name: Draw and read back on a surfaceless EGL display (llvmpipe here)
+        run: cargo run --locked -p wada-display -- gpu-probe --allow-software
       - if: failure()
         run: cat "$RUNNER_TEMP/sway.log"
 

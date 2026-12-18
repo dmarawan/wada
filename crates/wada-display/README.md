@@ -32,6 +32,14 @@ When the window closes or loses its connection, Linux runs
 Pass `--no-lock` or `--lock CMD` to change that. CI runs the same guest
 side against a headless sway output.
 
+## GPU check
+
+`wada-display gpu-probe` draws on a surfaceless EGL display and reads the
+frames back, the way a GPU-composited Hyprland will. It prints the
+renderer and the readback time for a 1080p frame and for one ninth of it.
+It refuses software renderers such as llvmpipe unless given
+`--allow-software`.
+
 ## Local checks
 
 On Linux run the tests before measuring.

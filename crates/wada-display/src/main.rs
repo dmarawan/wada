@@ -25,6 +25,8 @@ fn report(
 }
 
 #[cfg(target_os = "linux")]
+mod gpu;
+#[cfg(target_os = "linux")]
 mod grid;
 #[cfg(any(windows, test))]
 mod keymap;
