@@ -1,0 +1,307 @@
+# Wada display
+
+**Proposal for review · Windows host, Hyper-V, Omarchy guest**
+
+Keep VMConnect for boot, LUKS and recovery. Once Linux is unlocked, start
+a separate Hyprland session that composites on the shared GPU. Wada opens
+one ordinary Windows window for that session. Resizing the window changes
+the guest output. Keyboard and pointer input go back to Hyprland while
+the window has focus. Closing it must leave Linux and its disk running.
+
+## Decisions for the first prototype
+
+| Decision | Reason |
+|---|---|
+| Run a private Hyprland build with a virtual Aquamarine output and seat | GPU-P exposes `/dev/dxg`. Stock Hyprland still needs a DRM path that this device cannot supply. |
+| Render into a persistent texture using surfaceless EGL on Mesa D3D12 | A real GPU can composite the desktop without driving a physical connector. Verify the renderer in the compositor itself. |
+| Send changed pixels inline over a dedicated Hyper-V socket | A regular Hyper-V VM lacks WSLg's shared framebuffer infrastructure. Raw pixels give us a lossless reference and measurable costs. |
+| Retain the desktop in a D3D11 texture in an unelevated Windows presenter | Damage can update part of the image even when the next swapchain buffer has undefined contents. |
+| Start with one SDR output, 1280×720 at up to 60 Hz, capped at 1920×1080 | Make bandwidth, latency and memory bounded before adding codecs or monitors. |
+
+```text
+Linux guest                                            Windows host
+Wayland clients
+       ↓
+Hyprland → Mesa D3D12 → GPU-P
+       ↓ damaged pixels
+Aquamarine → bounded sender ─── frames ──────────────→ D3D11 → Wada window
+virtual seat + output      ←── input, size, ACK ──────┘
+                           AF_VSOCK  ↔  AF_HYPERV
+
+initramfs → kernel NBD     ←── separate disk socket ─→ Wada disk server
+```
+
+The [existing VM console](windows-host-hyperv.md#display) remains available.
+The owner has reached Hyprland 0.57.2 on `hyperv_drm` with llvmpipe.
+The [GPU-P results](hyperv-gpu-p.md#results) establish DKMS builds and
+driver package availability. GPU composition, readback speed and end-to-end
+latency on the GTX 1650 remain unmeasured.
+
+## What carries over from hyprland-wsl
+
+The [source review](hyperv-gpu-p.md#what-the-wsl-implementation-changes)
+covers [hyprland-wsl at b7fa494](https://github.com/Arman4464/hyprland-wsl/tree/b7fa4949eafebd1f68ce9ab98f3b59051c63abcd).
+Its two Aquamarine patches provide CPU-accessible buffers, virtual outputs
+and synthetic input. Five Hyprland patches cover DRM-free rendering,
+backend selection, cursors, capture and absolute pointer coordinates.
+Its WDP v2 protocol supports inline rectangles, frame acknowledgements
+and a WSLg-specific section transport. The related [Womarchy viewer](https://github.com/sytelus/womarchy/blob/967bfb7b779662370a7a00de8216dda877179eae/windows/omarchy/src/viewer.rs)
+shows how to present a retained image with D3D11.
+
+Use those ideas with a smaller Wada protocol. Leave out DAX, WSLENV,
+the bundled viewer and the WSL-specific Mesa workaround. The read-only
+WADAGPU disk carries matching driver libraries. It must never carry live
+frames, input or session secrets. Sunshine with NVENC is a useful
+comparison for streaming a CPU-composited desktop, but does not establish
+that Hyprland itself used GPU-P.
+
+**Before porting anything**, resolve provenance. The fork names
+BSD-3-Clause and MIT in its README and has no standalone license file
+at the reviewed commit. [Womarchy's license](https://github.com/sytelus/womarchy/blob/967bfb7b779662370a7a00de8216dda877179eae/LICENSE)
+distinguishes the BSD-3-Clause compositor patches from its MIT code.
+Verify each file and modification, keep the required notices and obtain
+permission for anything unclear or implement it independently. The fork
+targets Hyprland 0.56.2 and Aquamarine 0.15.1. Pin a compatible set for
+0.57.2 and test the owner's Lua configuration before packaging.
+
+## Starting and leaving a session
+
+1. Start the VM as today. Keep the process that owns the volume locks and
+   serves NBD alive independently of the viewer. VMConnect handles early
+   boot, disk unlock and native Linux login. No display code runs in the
+   initramfs. Never forward the LUKS prompt through the display protocol.
+2. From a logged-in guest console, explicitly choose the Wada session.
+   For the prototype, leave the stock graphical session first. Run the
+   launcher as the desktop user. Require a Hyper-V guest, GPU-P device
+   access and the expected read-only WADAGPU mount at `/usr/lib/wsl`.
+   Wait at most ten seconds for the mount. Check the [matching libraries
+   and Mesa drivers](hyperv-gpu-p.md#bring-up-the-guest-in-layers).
+3. Scope the D3D12 adapter selection and library paths to the session.
+   Create a surfaceless EGL context, render and read back a known image,
+   and report the GL vendor, renderer and adapter. Refuse software fallback
+   in this mode. Repeat the renderer check in Hyprland after startup.
+   A successful CUDA or NVENC probe alone says nothing about composition.
+4. Pair through VMConnect as described below, then start the compositor
+   with a private Wayland socket, one virtual output named `WADA-1` and
+   one virtual seat. Use a session-local output override if the Lua config
+   names a physical monitor. Leave native packages, login defaults,
+   plugins and configuration files intact. Any later prepare integration
+   must be opt-in, previewed, journaled and undoable.
+5. On setup failure return to the console with a specific diagnostic and
+   the option to start stock Hyprland. VMConnect can show the console,
+   but it cannot mirror the virtual output. Keep a way to switch to a
+   recovery VT and end only the Wada session. Verify this on Omarchy
+   before offering automatic launch.
+
+## Connection and trust boundary
+
+Linux listens on an unprivileged `AF_VSOCK` stream port using `hv_sock`.
+Windows initiates `AF_HYPERV` / `HV_PROTOCOL_RAW` to the **exact running VM
+ID** from the selected Wada enrollment. Use a dedicated display port,
+provisionally `0x57414441`, and its service GUID
+`57414441-facb-11e6-bd58-64006a7986d3`. Check for collisions with the
+enrollment's NBD port and other services, and refuse a conflict. Never
+probe the disk listener. The [Linux transport](https://github.com/torvalds/linux/blob/v6.18/net/vmw_vsock/hyperv_transport.c#L295-L346)
+handles host-initiated connections and identifies the host as CID 2.
+Reject other peers. Follow [Microsoft's service registration guidance](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/make-integration-service)
+with a separate, unbraced GUID key. Record ownership and remove only
+Wada's own registration when the last dependent enrollment goes away.
+
+The host controller authorizes the interactive session owner and supplies
+only the VM identity and endpoint. The viewer runs at normal user privilege.
+Prove on Windows that it can connect with narrowly scoped access. If a
+privileged connect is necessary, have a small broker validate the caller,
+enrollment and running VM, then hand off only that connected stream.
+Never let it connect to a caller-specified GUID. The viewer parses
+frames and manages graphics and input. It never receives a disk handle
+or an elevated token.
+
+**Prototype pairing.** A VM ID selects the machine. A port can still be
+occupied by the wrong process. Have the guest launcher bind first, generate
+a fresh 128-bit random secret and show it once as grouped hex on the guest
+console. Enter it in the Wada window. Use a reviewed TLS 1.3 implementation
+with a [pre-shared key (PSK)](https://www.rfc-editor.org/rfc/rfc9257),
+ephemeral key exchange, a display-specific identity and no early data.
+Scope the secret to one launcher and one boot. The viewer pins the
+selected VM ID before connecting and never tries a second VM. Include
+the port and protocol version in the [PSK importer](https://www.rfc-editor.org/rfc/rfc9258)
+context. Prove library support in the transport spike. No plaintext fallback.
+
+Allow one authenticated viewer. Limit pending handshakes, expire pairing
+after two minutes and invalidate it after three failures. Clear the prompt
+and erase the pairing secret on success. Disable session resumption.
+Never put secrets in command lines, files, logs or environment
+variables. Treat authenticated guest pixels and control messages as
+untrusted. Disable clipboard, file transfer, audio, host command execution
+and global input hooks.
+
+## From a client commit to a Windows frame
+
+The user-session launcher owns the guest socket and TLS state. It hands
+validated input and frame credit to the backend over a private local
+channel. The backend lends it a bounded CPU buffer for each frame, with
+explicit release after the sender finishes copying. The guest can keep
+one session running across viewer restarts without granting a new viewer
+access to the Wayland socket.
+
+**Render.** Aquamarine advertises only formats the backend can allocate.
+Start with Wayland shared-memory clients and a persistent full-output GL
+framebuffer. Disable direct scanout, hardware cursors and unsupported
+dma-buf import or export. Check native Wayland, Xwayland, the terminal,
+panel, lock screen and effects individually. A GPU compositor can still
+have clients that fall back to software. Report those separately.
+
+**Read back.** Keep GL work on the rendering thread. Accumulate output
+damage since the last captured frame, including both old and new bounds of
+moving windows and the software cursor. Include shadows and blur expansion.
+Clip and merge rectangles. If damage history is uncertain, redraw the whole
+output. Read only the final composited pixels with `glReadPixels`, converting
+GL origin, channel order and row padding once. Initialize the unused byte
+to 255. Never transmit padding or uninitialized texture contents.
+
+**Send.** Give a worker an immutable packed frame. Never wait on the
+socket or the presenter in the compositor loop. Start with one outstanding
+frame and one pending damage region. While waiting for an acknowledgement,
+union new damage and skip intermediate readbacks. Keep dispatching Wayland
+and input events. When credit returns, capture the latest pixels covering
+that union. For example, if a pointer moves A → B → C during a stall,
+the next update must erase A as well as draw C. Never discard a delta that
+a later frame needs as its base.
+
+**Present.** Validate the entire frame before updating the retained
+`DXGI_FORMAT_B8G8R8A8_UNORM` texture with [UpdateSubresource](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11devicecontext-updatesubresource).
+Draw that texture into the current [flip-model swapchain](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model)
+buffer, scaling uniformly and clearing any bars. Present at vertical sync.
+Acknowledge once the upload is consumed and presentation succeeds. This
+measures acceptance by the presenter. Physical scanout occurs later.
+A lost D3D device invalidates the retained image. Recreate it and require
+a fresh full frame before displaying anything.
+
+### Proposed stream contract
+
+One full-duplex stream per session. Use explicit little-endian fields and
+exact reads and writes. A 16-byte header carries version (u16), type (u16),
+payload length in bytes (u32) and output generation (u64). Version 1 has
+no optional extensions. Reject unknown types, wrong directions, invalid
+state transitions and oversized lengths before allocating. Close only
+the display connection on malformed input or a truncated message.
+
+| Message | Direction | Rule |
+|---|---|---|
+| Hello / Ready | Windows → Linux / Linux → Windows | After authentication, Hello uses generation 0. Ready confirms version, dimensions, refresh and limits at generation 1. |
+| Frame | Linux → Windows | Sequence and base sequence (u64 each), rectangle count (u32), rectangle list, then tightly packed pixel rows in list order. |
+| Ack | Windows → Linux | Return the outstanding sequence in its generation exactly once. No speculative credit. |
+| Resize / Configured | Windows → Linux / Linux → Windows | Request a size. Guest confirms the accepted size and increments generation after the previous frame drains. |
+| Visibility / Refresh | Windows → Linux | Suspend capture when hidden. Refresh invalidates the base and requests a full image. |
+| Focus / Key / Pointer / Button / Wheel | Windows → Linux | Process in stream order, only for the active output and focused seat. |
+| Close | Either | End presentation, release input and invalidate frame history. EOF has the same effect. |
+
+- Allow 320–1920 pixels wide and 200–1080 high at 1–60 Hz. Each rectangle
+  has four u32 fields for left, top, width and height in output pixels.
+  Use top-left origin, nonempty, disjoint, in-bounds rectangles and opaque
+  BGRX8 in SDR. Limit the count to 64. Fall back to a full frame when
+  fragmentation exceeds the limit. An idle output sends no frames.
+- Cap control payloads at 256 bytes and frame payloads at
+  20 + 64 × 16 + 1920 × 1080 × 4 = **8,295,444 bytes**. Check all additions,
+  products, bounds, exact byte counts and sequence increments before use.
+  Bound queues and rates independently of message size. Coalesce motion
+  and resize requests. On input queue exhaustion release the seat and
+  disconnect. Never silently lose a key-up.
+- Start each generation at sequence 1 with base 0 and a single full-screen
+  rectangle. Deltas must name the last acknowledged sequence. For a lost
+  base, discard the valid but unusable delta and send Refresh in place of
+  Ack. Refresh names and retires that outstanding sequence. Resume with
+  a full frame at the next sequence and base 0. Never patch a stale image.
+  If the viewer loses its texture while idle, reconnect for a new base.
+- Drain and acknowledge a valid in-flight frame normally before changing
+  size. Allow one resize transaction at a time. Suppress input from the
+  request until the new full image arrives. If hidden, send Visibility
+  first, discard any outstanding image with Refresh and defer capture
+  until visible. Always resume with a full image. A five-second stall on
+  a partial message or outstanding frame ends the connection. Idle
+  sessions have no frame deadline. Keep control reads independent of
+  blocked pixel writes.
+
+## Input, resize and disconnect
+
+Use Windows client-area physical pixels with per-monitor DPI awareness.
+Debounce live resize, retain the last confirmed geometry while stretching
+the old image, and switch input coordinates only when the new full frame
+is visible. Ignore clicks in the bars. Subtract the content origin, divide
+by the displayed content dimensions, then scale and clamp into the guest
+pixel range. In a 1600×1000 window a 1280×720 output occupies 1600×900
+with 50-pixel top and bottom bars. The center maps to (640, 360).
+
+Forward physical key transitions, including extended scan codes, through
+a tested Windows-to-evdev map. Let the guest keyboard layout and repeat
+logic interpret them. Forward absolute motion, buttons and wheel events
+to the virtual seat. Draw the cursor once in the guest and hide the host
+cursor only over focused content. Reserve a visible host escape shortcut
+to release capture. Keep Windows secure shortcuts local. Never inject
+input into the host or into other guest seats.
+
+On focus loss, minimize, host lock, generation change or disconnect,
+release held keys and buttons, cancel capture and clear pending motion.
+On redisplay or reconnect, require explicit focus before accepting input.
+Treat a Windows session lock as a disconnect. Blank retained pixels and
+discard queued frames on lock and disconnect. Lock the guest session on
+disconnect and require a new authenticated connection and a full frame
+of the lock screen before resuming. If locking cannot be confirmed, keep
+the viewer blank and require recovery at the guest console. A reconnect
+must never replay pre-lock pixels. Require a working guest locker before
+starting the interactive prototype.
+
+A closed viewer leaves the compositor alive with capture suspended.
+To reopen, the logged-in owner must request a fresh pairing secret on
+the recovery console. Invalidate any pending pairing on logout, VM
+restart or stop. If the compositor exits, close the viewer and return to
+the console. Only Wada's existing VM lifecycle may decide when to release
+disk locks or detach drives.
+
+## Performance budget and review gates
+
+| Changed area at 60 Hz | Bytes per frame | Pixel traffic before framing |
+|---|---:|---:|
+| 1280×720, full | 3,686,400 | 221 MB/s |
+| 1920×1080, full | 8,294,400 | 498 MB/s |
+| 1920×1080, 10% | 829,440 | 50 MB/s |
+
+These are calculated bandwidth requirements. With one frame in
+flight, a 60 Hz target leaves about 16.7 ms for rendering, readback,
+transport, upload, presentation and acknowledgement together. A single
+synchronous readback can stall the compositor. Measure the cost before
+adding a second in-flight frame, asynchronous pixel buffers or a codec.
+
+1. **Transport and viewer.** Use a synthetic color grid and moving square
+   over a local stream, then a disposable Hyper-V guest. Test the proposed
+   pairing, service permissions and throughput with GPU-P disabled.
+   Verify corners, channels, stride, cursor trails, resize and recovery
+   against a full-frame reference after every accepted delta.
+2. **Failure tests.** Fragment and truncate messages at every field.
+   Exercise bad lengths, coordinate overflow, unknown generations,
+   duplicate acknowledgements, a wrong VM or secret, slow readers and
+   viewer crashes mid-drag. Assert bounded memory, no stuck input and no
+   stale frame after lock. Run a parallel NBD workload on a throwaway
+   image and prove display failures cannot stop disk service or release
+   locks. Check disk latency under video traffic as well.
+3. **Guest port.** First prove surfaceless D3D12 with a test scene. Then
+   boot the private compositor on a disposable guest with the pinned
+   Omarchy stack. Verify the renderer, Lua startup, fractional DPI,
+   common clients, lock and recovery. Reboot without display mode and
+   verify the stock session and package files are unchanged.
+4. **Owner hardware trial.** Compare VMConnect with llvmpipe and Wada
+   display at matched sizes on the GTX 1650. Record idle, typing, window
+   drags, terminal scrolling and full-screen video at 720p and 1080p.
+   Report damage fraction, bytes/s, CPU and GPU load, presented fps,
+   dropped updates and p50/p95 frame and input latency. Use local clocks
+   for stage durations and a high-speed camera for input-to-photon delay.
+   Do not subtract unsynchronized host and guest timestamps.
+
+Start with 720p interactive use. Target zero idle pixel traffic, bounded
+queues and p95 input-to-photon below 50 ms during typing and dragging.
+Treat 1080p60 as an experiment. If readback dominates, test asynchronous
+staging. If transport dominates, compare lossless rectangle compression
+and hardware encoding for sustained motion, including conversion and
+decode costs and text quality. Keep raw frames as the correctness oracle.
+Record results in the [GPU-P notes](hyperv-gpu-p.md#results) before
+choosing a default.

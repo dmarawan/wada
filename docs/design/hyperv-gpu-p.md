@@ -170,6 +170,9 @@ or be skipped by a session manager.
 
 ## Wada display
 
+The [Wada display proposal](wada-display.md) turns these findings into a
+guest session, frame protocol and Windows presenter for ordinary Hyper-V.
+
 ### What the WSL implementation changes
 
 Reviewed [Arman4464/hyprland-wsl at b7fa494](https://github.com/Arman4464/hyprland-wsl/tree/b7fa4949eafebd1f68ce9ab98f3b59051c63abcd).
