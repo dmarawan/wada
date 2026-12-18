@@ -50,6 +50,8 @@ pub enum Phase {
     Verified,
     Starting,
     Paused,
+    Running,
+    Stopping,
     Releasing,
     Released,
     Quarantined,
@@ -82,6 +84,8 @@ pub struct Record {
     pub backup: Option<Identity>,
     #[serde(default)]
     pub resources: super::mapping::Resources,
+    #[serde(default)]
+    pub generation: Option<String>,
 }
 
 impl Record {
@@ -94,6 +98,7 @@ impl Record {
             primary: None,
             backup: None,
             resources: Default::default(),
+            generation: None,
         })
     }
 }
@@ -176,6 +181,17 @@ impl Lock {
         Ok(lock)
     }
 
+    pub fn previous(&self, enrollment: &str) -> Result<Option<String>> {
+        if !self.path.try_exists()? {
+            return Ok(None);
+        }
+        let last = read(&self.path)?;
+        ensure!(last.phase == Phase::Released);
+        Ok(last
+            .generation
+            .filter(|_| last.consent.enrollment == enrollment))
+    }
+
     pub fn save(&self, record: &Record) -> Result<()> {
         ensure!(
             self.path.file_stem().and_then(|s| s.to_str())
@@ -198,7 +214,9 @@ impl Lock {
                     | (Claimed, Verified)
                     | (Verified, Starting)
                     | (Starting, Paused)
-                    | (Paused, Releasing)
+                    | (Paused, Running)
+                    | (Running, Stopping)
+                    | (Stopping, Releasing)
                     | (Releasing, Released)
             ),
             "invalid registry transition"

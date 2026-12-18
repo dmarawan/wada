@@ -365,7 +365,7 @@ impl Mapping {
         self.disk.as_ref().context("unclaimed map")
     }
 
-    fn verify(&self, layout: &ValidatedLayout, plan: &Plan) -> Result<()> {
+    fn check_claims(&self, layout: &ValidatedLayout) -> Result<()> {
         let d = self.output()?;
         verify_fd(self.disk()?, d)?;
         policy::synthetic(&d.to_string())?;
@@ -384,6 +384,19 @@ impl Mapping {
                 "unexpected holder of {input}"
             );
         }
+        Ok(())
+    }
+
+    pub fn monitor(&self, stage: &Staged) -> Result<()> {
+        self.check_claims(&stage.survey.layout)?;
+        binding::unique(&self.bindings)?;
+        ensure!(direct::source(&stage.survey.layout)? == stage.record.consent.plan.gpt_sha256);
+        survey::running(stage)
+    }
+
+    fn verify(&self, layout: &ValidatedLayout, plan: &Plan) -> Result<()> {
+        self.check_claims(layout)?;
+        let g = layout.kernel().geometry;
         let mut view = direct::View {
             file: self.disk()?,
             position: 0,

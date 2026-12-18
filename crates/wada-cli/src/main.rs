@@ -1,6 +1,7 @@
 //! The `wada` command.
 
 mod prepare;
+mod vm;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,6 +24,31 @@ struct Cli {
 enum Command {
     /// Plan preparing this Windows or Linux to boot as the VM. Apply or undo only after confirmation.
     Prepare(prepare::Options),
+    /// Pick the Windows to boot as a VM and record it for the Wada service. Run with sudo.
+    Enroll(vm::EnrollOptions),
+    /// Show the plan for booting the enrolled Windows as a VM, confirm, and start it.
+    Start {
+        /// The enrollment ID. Needed only if you have more than one.
+        id: Option<String>,
+    },
+    /// Show the running VM in a window, with sound, clipboard and USB devices you pick.
+    View {
+        /// The session ID. Defaults to the last one started here.
+        session: Option<String>,
+        /// Open the window full screen.
+        #[arg(long)]
+        full_screen: bool,
+    },
+    /// Show a VM session's phase.
+    Status {
+        /// The session ID. Defaults to the last one started here.
+        session: Option<String>,
+    },
+    /// Ask the VM to shut down, then release the disk.
+    Stop {
+        /// The session ID. Defaults to the last one started here.
+        session: Option<String>,
+    },
     /// Check whether the other OS can be booted as a VM here. Only reads; changes nothing.
     Doctor {
         /// Scan this disk image instead of the computer's disks. Repeatable.
@@ -50,6 +76,14 @@ fn run() -> Result<ExitCode> {
             prepare::run(options)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Enroll(options) => vm::enroll(options).map(|()| ExitCode::SUCCESS),
+        Command::Start { id } => vm::start(id).map(|()| ExitCode::SUCCESS),
+        Command::View {
+            session,
+            full_screen,
+        } => vm::view(session, full_screen).map(|()| ExitCode::SUCCESS),
+        Command::Status { session } => vm::status(session).map(|()| ExitCode::SUCCESS),
+        Command::Stop { session } => vm::stop(session).map(|()| ExitCode::SUCCESS),
         Command::Doctor { images, json } => {
             let scan = if images.is_empty() {
                 match host::scan_host() {
@@ -125,7 +159,7 @@ fn print_report(report: &Report) {
         "{}",
         match report.verdict {
             Verdict::Ready =>
-                "Verdict: nothing blocks booting it as a VM. (The boot step comes in phase 1.)",
+                "Verdict: nothing blocks booting it as a VM. Next: sudo wada enroll, then wada start.",
             Verdict::Blocked => "Verdict: blocked. Fix the BLOCK findings above first.",
             Verdict::NothingToBoot => "Verdict: no other system to boot was found.",
         }

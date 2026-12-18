@@ -47,6 +47,12 @@ fn claimed_fixture() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "claimed-fixture")]
+const FIXTURE_SIZE: super::super::worker::Size = super::super::worker::Size {
+    memory_mib: 2048,
+    vcpus: 2,
+};
+
 fn exercise(l: u64) -> Result<()> {
     let source = disposable(&std::env::temp_dir())?;
     let path = source.path().join("source.img");
@@ -61,6 +67,8 @@ fn exercise(l: u64) -> Result<()> {
             .arg(l.to_string())
             .env("TMPDIR", source.path()),
     )?;
+    #[cfg(feature = "claimed-fixture")]
+    native_tree(&path, l)?;
     let mut oracle = fixture::oracle::Oracle::seed(&path, l as usize)?;
     let image = File::open(&path)?;
     let mut session = fixture::Session::new(source.path())?;
@@ -104,13 +112,20 @@ fn exercise(l: u64) -> Result<()> {
     )?;
     // Inject journal failures after every binding, before and after creating
     // the empty map, after loading the inactive table and after taking the claim.
-    for fault in 0..=8 {
+    for fault in 0..=9 {
         let dir = disposable(Path::new(PRIVATE))?;
         let private_dir = PrivateDir::open(dir.path())?;
         let primary = private_dir.create_read_only("primary", plan.primary())?;
         let backup = private_dir.create_read_only("backup", plan.backup())?;
         #[cfg(feature = "claimed-fixture")]
         if fault == 8 {
+            let (built, manifest) =
+                wada_core::firewall::esp::build_esp(&layout, &mut &image, private, 0x237fedab)?;
+            check_servicing(&layout, private, &image, &built, &manifest)?;
+            oracle.boot_image(built)?;
+        }
+        #[cfg(feature = "claimed-fixture")]
+        if fault == 9 {
             install_probe(dir.path(), &mut oracle)?;
         }
         let esp = private_dir.create_writable("esp", oracle.private())?;
@@ -156,6 +171,12 @@ fn exercise(l: u64) -> Result<()> {
             let error = result.unwrap_err();
             ensure!(error.to_string() == "injected checkpoint", "{error:#}");
             drop(map);
+        } else if fault == 8 {
+            result?;
+            #[cfg(feature = "claimed-fixture")]
+            clean_and_crash(&layout, private, &map, dir.path())?;
+            map.verify(&layout, &plan)?;
+            map.release()?;
         } else {
             result?;
             for target in [guest, map.output()?] {
@@ -173,8 +194,14 @@ fn exercise(l: u64) -> Result<()> {
             {
                 let vm = Path::new("/var/lib/wada/vms")
                     .join(dir.path().file_name().context("session id")?);
-                let mut worker =
-                    super::super::worker::Worker::spawn(&layout, private, map.disk()?, &vm)?;
+                let mut worker = super::super::worker::Worker::spawn(
+                    &layout,
+                    private,
+                    map.disk()?,
+                    &vm,
+                    None,
+                    FIXTURE_SIZE,
+                )?;
                 worker.verify(map.disk()?)?;
                 ensure!(probe(map.output()?).is_err());
                 map.verify(&layout, &plan)?;
@@ -340,5 +367,156 @@ fn trace_probe(worker: &mut super::super::worker::Worker, trace: &Path, node: &P
         }
         anyhow::bail!("missing native async writes or flushes on the claimed disk");
     }
+    Ok(())
+}
+
+#[cfg(feature = "claimed-fixture")]
+fn native_tree(path: &Path, l: u64) -> Result<()> {
+    let dir = path.parent().context("fixture")?;
+    let mut file = File::open(path)?;
+    let g = strict::Geometry {
+        bytes: file.metadata()?.len(),
+        logical: l,
+        physical: l,
+        alignment_offset: 0,
+    };
+    let table = strict::read(&mut file, g)?;
+    let [esp, _, windows, _] = table.partitions.as_slice() else {
+        anyhow::bail!("fixture GPT")
+    };
+    let vol = format!("{}@@{}", path.display(), esp.offset(l));
+    let bcd = wada_core::bcd::fixture_store(table.disk_guid, esp.unique_guid, windows.unique_guid);
+    fs::write(dir.join("BCD"), bcd)?;
+    fixture::run(Command::new("bash").current_dir(dir).arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../wada-core/tests/efi/build.sh"
+    )))?;
+    fixture::run(Command::new("mmd").args([
+        "-i",
+        &vol,
+        "::/EFI",
+        "::/EFI/Microsoft",
+        "::/EFI/Microsoft/Boot",
+    ]))?;
+    for (file, name) in [("probe.efi", "bootmgfw.efi"), ("BCD", "BCD")] {
+        fixture::run(Command::new("mcopy").current_dir(dir).args([
+            "-i",
+            &vol,
+            file,
+            &format!("::/EFI/Microsoft/Boot/{name}"),
+        ]))?;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+#[cfg(feature = "claimed-fixture")]
+fn check_servicing(
+    layout: &ValidatedLayout,
+    private: PrivateEsp,
+    image: &File,
+    built: &[u8],
+    manifest: &wada_core::firewall::esp::Manifest,
+) -> Result<()> {
+    use wada_core::firewall::esp::validate_esp;
+    let mut update = built.to_vec();
+    let pattern = b"WADA-OVMF-DISK";
+    let pos = update
+        .windows(pattern.len())
+        .position(|p| p == pattern)
+        .context("EFI payload")?;
+    update[pos] ^= 1;
+    ensure!(
+        validate_esp(
+            &mut io::Cursor::new(update),
+            manifest,
+            layout,
+            private,
+            &mut &*image
+        )
+        .is_err(),
+        "divergent loader accepted"
+    );
+    let mut stale = manifest.clone();
+    stale.files[0].sha256[0] ^= 1;
+    ensure!(
+        validate_esp(
+            &mut io::Cursor::new(built),
+            &stale,
+            layout,
+            private,
+            &mut &*image
+        )
+        .is_err(),
+        "stale generation accepted"
+    );
+    eprintln!("rejected serviced guest loader and stale native manifest");
+    Ok(())
+}
+
+#[cfg(feature = "claimed-fixture")]
+fn clean_and_crash(
+    layout: &ValidatedLayout,
+    private: PrivateEsp,
+    map: &Mapping,
+    dir: &Path,
+) -> Result<()> {
+    use super::super::worker::{Worker, seal};
+    let vm = Path::new("/var/lib/wada/vms").join(dir.file_name().context("session")?);
+    let mut prior = None;
+    for count in 1..=2 {
+        let mut worker = Worker::spawn(
+            layout,
+            private,
+            map.disk()?,
+            &vm,
+            prior.as_deref(),
+            FIXTURE_SIZE,
+        )?;
+        worker.resume()?;
+        let start = std::time::Instant::now();
+        while !worker.poll(false)? {
+            ensure!(
+                start.elapsed() < Duration::from_secs(90),
+                "guest shutdown timeout"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(worker);
+        map.disk()?.sync_all()?;
+        ensure!(fs::read(vm.join("proof"))? == b"WADA-OVMF-DISK");
+        fs::remove_file(vm.join("proof"))?;
+        prior = Some(seal(&vm)?);
+        eprintln!("T7 private ESP boot {count} and QMP guest shutdown verified");
+    }
+    ensure!(
+        Worker::spawn(
+            layout,
+            private,
+            map.disk()?,
+            &vm,
+            Some("wrong generation"),
+            FIXTURE_SIZE
+        )
+        .is_err()
+    );
+    let mut worker = Worker::spawn(
+        layout,
+        private,
+        map.disk()?,
+        &vm,
+        prior.as_deref(),
+        FIXTURE_SIZE,
+    )?;
+    worker.resume()?;
+    // SAFETY: this exact, verified QEMU process is still our worker's child.
+    ensure!(unsafe { libc::kill(worker.trace_id().try_into()?, libc::SIGKILL) } == 0);
+    ensure!(
+        worker.poll(false).is_err(),
+        "killed guest counted as a clean shutdown"
+    );
+    drop(worker);
+    ensure!(probe(map.output()?).is_err());
+    eprintln!("QEMU crash denied clean release and preserved supervisor claim");
     Ok(())
 }

@@ -17,6 +17,8 @@ use crate::scan::{DiskScan, Layer, Scan, Source, TableKind, Usage};
 pub mod esp;
 pub mod planner;
 #[cfg(target_os = "linux")]
+pub mod prepared;
+#[cfg(target_os = "linux")]
 pub mod private;
 
 /// Kernel device number. No paths or free-form target strings enter a table.

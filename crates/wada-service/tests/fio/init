@@ -1,0 +1,22 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+trap 'echo WADA_FAILED; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/shm
+mount -t tmpfs tmpfs /dev/shm
+. /load
+for i in $(seq 1 100); do test ! -b /dev/vda || break; sleep 0.1; done
+# The only virtio device is the new ext4 benchmark image. The test never
+# attaches an OS installation or provides a host path to fio.
+test "$(cat /sys/block/vda/size)" = 524288
+mount -t ext4 /dev/vda /scratch
+test -e /scratch/WADA_FIO_ONLY
+sh /run.sh /scratch
+umount /scratch
+echo WADA_UNMOUNTED
+trap - EXIT
+poweroff -f

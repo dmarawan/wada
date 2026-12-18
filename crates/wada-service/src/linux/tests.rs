@@ -39,8 +39,12 @@ fn consent() -> Consent {
             length: 8192,
         },
         esp_sha256: "sha".into(),
+        prepare_sha256: "prepared".into(),
+        source_generation: "gen".into(),
         private_guid: "private-esp".into(),
         esp_slot: 1,
+        memory_mib: 4096,
+        vcpus: 2,
         metadata_sha256: ["head".into(), "tail".into()],
     };
     Consent::new(
@@ -174,6 +178,8 @@ fn crash_after_each_durable_transition() -> Result<()> {
         Verified,
         Starting,
         Paused,
+        Running,
+        Stopping,
         Releasing,
         Released,
     ];

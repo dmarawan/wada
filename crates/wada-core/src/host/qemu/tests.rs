@@ -28,7 +28,7 @@ pub(super) const CONFIG: Config = Config {
 #[test]
 fn exact_kvm_arguments() {
     assert_eq!(
-        CONFIG.arguments(Backend::Kvm, 8, 9, "/usr/share/OVMF/OVMF_CODE_4M.fd"),
+        CONFIG.arguments(Backend::Kvm, 8, 9, 10, "/usr/share/OVMF/OVMF_CODE_4M.fd"),
         include_str!("kvm.args").lines().collect::<Vec<_>>()
     );
 }
@@ -186,6 +186,9 @@ fn boot_ovmf() -> Result<()> {
             CONFIG.check_graph(&graph, Backend::Fixture),
             Err(Error::DiskGraph)
         ));
+        if boot == 1 {
+            spice_handshake(&mut vm)?;
+        }
         vm.resume()?;
         ensure!(vm.resume().is_err());
         let start = Instant::now();
@@ -233,5 +236,35 @@ fn boot_ovmf() -> Result<()> {
             )?;
         }
     }
+    Ok(())
+}
+
+/// Pass one end of a socket pair to QEMU as a SPICE client, as the service
+/// does for the desktop viewer, and check that SPICE answers a main-channel
+/// link message on the other end.
+fn spice_handshake(vm: &mut Vm) -> Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    let (mut ours, theirs) = UnixStream::pair()?;
+    ours.set_read_timeout(Some(Duration::from_secs(10)))?;
+    vm.add_display_client(std::os::fd::OwnedFd::from(theirs))?;
+    let mut link = Vec::new();
+    link.extend_from_slice(b"REDQ");
+    for field in [2u32, 2, 18, 0] {
+        // major, minor, size of the link message, connection ID
+        link.extend_from_slice(&field.to_le_bytes());
+    }
+    link.extend_from_slice(&[1, 0]); // main channel, ID 0
+    for field in [0u32, 0, 18] {
+        // common and channel capability counts, capability offset
+        link.extend_from_slice(&field.to_le_bytes());
+    }
+    ours.write_all(&link)?;
+    let mut reply = [0; 16];
+    ours.read_exact(&mut reply)?;
+    ensure!(
+        &reply[..4] == b"REDQ" && reply[4..8] == 2u32.to_le_bytes(),
+        "no SPICE reply: {reply:?}"
+    );
     Ok(())
 }

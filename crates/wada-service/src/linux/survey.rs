@@ -17,18 +17,87 @@ use wada_core::scan::{Scan, Source, Usage, scan_disk};
 
 use super::{PRIVATE, policy, registry::Identity};
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Enrollment {
-    uid: u32,
-    node: String,
+    pub(super) uid: u32,
+    pub(super) node: String,
     pub wwid: String,
-    gpt_sha256: String,
-    system: String,
-    esp: String,
-    dedicated: Vec<String>,
-    private_guid: [u8; 16],
-    private_sha256: String,
+    pub(super) gpt_sha256: String,
+    pub(super) system: String,
+    pub(super) esp: String,
+    pub(super) dedicated: Vec<String>,
+    pub(super) private_guid: [u8; 16],
+    pub(super) private_sha256: String,
+    pub(super) volume_id: u32,
+    pub(super) source_generation: String,
+    pub(super) prepare_sha256: String,
+    /// The VM's size, chosen at enrollment (T44).
+    #[serde(default = "default_memory")]
+    pub(super) memory_mib: u32,
+    #[serde(default = "default_vcpus")]
+    pub(super) vcpus: u8,
+}
+
+fn default_memory() -> u32 {
+    4096
+}
+
+fn default_vcpus() -> u8 {
+    2
+}
+
+fn is_zero<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// The host's memory in MiB and online CPUs.
+pub(super) fn host_size() -> Result<(u64, u64)> {
+    let meminfo = fs::read_to_string("/proc/meminfo")?;
+    let kib: u64 = meminfo
+        .lines()
+        .find_map(|l| l.strip_prefix("MemTotal:"))
+        .and_then(|v| v.trim().strip_suffix("kB"))
+        .context("MemTotal")?
+        .trim()
+        .parse()?;
+    // SAFETY: sysconf has no preconditions.
+    let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    ensure!(cpus > 0);
+    Ok((kib / 1024, cpus as u64))
+}
+
+/// Leave the host at least 2 GiB and one CPU's worth of room.
+pub(super) fn check_size(memory_mib: u32, vcpus: u8, (total, cpus): (u64, u64)) -> Result<()> {
+    ensure!(
+        memory_mib >= 1024 && u64::from(memory_mib) + 2048 <= total,
+        "the VM's {memory_mib} MiB do not fit this host's {total} MiB with 2 GiB to spare: \
+         enroll again with a smaller --memory"
+    );
+    ensure!(
+        vcpus >= 1 && u64::from(vcpus) <= cpus,
+        "the VM's {vcpus} CPUs exceed this host's {cpus}: enroll again with fewer --cpus"
+    );
+    Ok(())
+}
+
+/// Half the host, at least 2 GiB and 2 CPUs where it has them, at most
+/// 16 GiB and 8 CPUs.
+pub(super) fn default_size((total, cpus): (u64, u64)) -> (u32, u8) {
+    let half = (total / 2 / 1024 * 1024).clamp(2048, 16384);
+    let memory = half.min(total.saturating_sub(2048)).max(1024);
+    let vcpus = (cpus / 2).clamp(2, 8).min(cpus).max(1);
+    (memory as u32, vcpus as u8)
+}
+
+/// The kernel's hardware identifier of a whole disk in /sys/block.
+pub(super) fn wwid(sys: &Path) -> Result<String> {
+    let path = if sys.join("wwid").try_exists()? {
+        "wwid"
+    } else {
+        "device/wwid"
+    };
+    Ok(fs::read_to_string(sys.join(path))?.trim().to_owned())
 }
 
 fn asset(path: &Path) -> Result<File> {
@@ -42,7 +111,7 @@ fn asset(path: &Path) -> Result<File> {
 }
 
 pub fn enroll(id: &str, uid: u32) -> Result<Enrollment> {
-    let file = asset(&Path::new("/etc/wada/installations").join(id))?;
+    let file = asset(&Path::new(super::enroll::INSTALLATIONS).join(id))?;
     ensure!(file.metadata()?.len() <= 16384);
     let config: Enrollment = serde_json::from_reader(file)?;
     ensure!(config.uid == uid);
@@ -71,10 +140,18 @@ pub struct Summary {
     pub partitions: Vec<Partition>,
     pub esp: Identity,
     pub esp_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prepare_sha256: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source_generation: String,
     pub private_guid: String,
     pub esp_slot: u32,
     pub metadata_sha256: [String; 2],
     pub rules: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub memory_mib: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub vcpus: u8,
 }
 
 // Include the entire logical PMBR, both headers and both complete arrays.
@@ -106,7 +183,7 @@ pub(super) fn dev(n: u64) -> Device {
     }
 }
 
-fn scan(file: &mut File, kernel: &KernelDisk, claimed: Option<&str>) -> Result<Scan> {
+pub(super) fn scan(file: &mut File, kernel: &KernelDisk, claimed: Option<&str>) -> Result<Scan> {
     // Only read this enrolled disk. T37 checks the host root separately.
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
     let devnum_of = |path: &Path| {
@@ -184,14 +261,7 @@ pub fn revalidate(record: &super::Record, holder: &str) -> Result<()> {
 
 fn inspect(config: &Enrollment, id: &str, session: &str, claimed: Option<&str>) -> Result<Survey> {
     let sys = Path::new("/sys/block").join(&config.node);
-    let wwid = || -> Result<String> {
-        let path = if sys.join("wwid").try_exists()? {
-            "wwid"
-        } else {
-            "device/wwid"
-        };
-        Ok(fs::read_to_string(sys.join(path))?.trim().to_owned())
-    };
+    let wwid = || wwid(&sys);
     let sequence =
         || -> Result<u64> { Ok(fs::read_to_string(sys.join("diskseq"))?.trim().parse()?) };
     ensure!(wwid()? == config.wwid);
@@ -276,6 +346,22 @@ fn inspect(config: &Enrollment, id: &str, session: &str, claimed: Option<&str>) 
     io::copy(&mut (&esp).take(m.len()), &mut hash)?;
     let esp_sha256 = format!("{:x}", hash.finalize());
     ensure!(esp_sha256 == config.private_sha256, "private ESP changed");
+    let prepare_sha256 = wada_core::firewall::prepared::fingerprint(&mut source, &layout)?;
+    ensure!(
+        prepare_sha256 == config.prepare_sha256,
+        "Windows preparation changed"
+    );
+    // Reconstruct the enrolled manifest in memory. Never copy back or
+    // replace guest state when one side has been serviced independently.
+    let (baseline, manifest) =
+        wada_core::firewall::esp::build_esp(&layout, &mut source, private, config.volume_id)?;
+    ensure!(
+        manifest.source_generation == config.source_generation,
+        "native boot files changed"
+    );
+    drop(baseline);
+    wada_core::firewall::esp::validate_esp(&mut &esp, &manifest, &layout, private, &mut source)?;
+    check_size(config.memory_mib, config.vcpus, host_size()?)?;
     let rules = policy::rules(&config.wwid, session, &partitions)?;
     let g = kernel.geometry;
     let summary = Summary {
@@ -292,8 +378,12 @@ fn inspect(config: &Enrollment, id: &str, session: &str, claimed: Option<&str>) 
             length: m.len(),
         },
         esp_sha256,
+        prepare_sha256,
+        source_generation: manifest.source_generation,
         private_guid: private.guid.to_string(),
         esp_slot: slot,
+        memory_mib: config.memory_mib,
+        vcpus: config.vcpus,
         metadata_sha256: [plan.primary(), plan.backup()]
             .map(|b| format!("{:x}", Sha256::digest(b))),
         rules,
@@ -316,4 +406,22 @@ fn inspect(config: &Enrollment, id: &str, session: &str, claimed: Option<&str>) 
         _source: source,
         _esp: esp,
     })
+}
+
+/// While the guest is live do not inspect its NTFS or private FAT state.
+pub fn running(stage: &super::Staged) -> Result<()> {
+    let c = &stage.record.consent;
+    let config = enroll(&c.enrollment, c.caller.uid)?;
+    let sys = Path::new("/sys/block").join(&config.node);
+    let attr = if sys.join("wwid").try_exists()? {
+        "wwid"
+    } else {
+        "device/wwid"
+    };
+    ensure!(
+        fs::read_to_string(sys.join(attr))?.trim() == c.plan.wwid
+            && fs::read_to_string(sys.join("diskseq"))?.trim() == c.plan.sequence.to_string()
+            && fs::read_to_string(sys.join("dev"))?.trim() == c.plan.device
+    );
+    policy::guarded(&c.plan, &c.id)
 }

@@ -110,6 +110,68 @@ struct Reader<'a> {
 
 /// Reads the whole hive and returns its root key.
 pub fn read(bytes: &[u8]) -> Result<Key, HiveError> {
+    let (mut reader, root) = open(bytes)?;
+    reader.key(root, 0)
+}
+
+/// Read a single value from a clean hive. Windows SOFTWARE and SYSTEM
+/// exceed the limits of the full BCD tree walk. Never raise those limits.
+pub fn value_at(bytes: &[u8], path: &[&str], value: &str) -> Result<Value, HiveError> {
+    let (reader, mut at) = open(bytes)?;
+    if path.len() > MAX_DEPTH {
+        return Err(HiveError::Limit("path depth"));
+    }
+    let key = |offset| {
+        let (nk, _) = reader.cell(offset)?;
+        if nk.len() < 76 || &nk[..2] != b"nk" {
+            return Err(cell_error(offset, "not a key"));
+        }
+        Ok(nk)
+    };
+    for part in path {
+        let nk = key(at)?;
+        let count = u32_at(nk, 20) as usize;
+        let mut children = vec![];
+        if count > 0 {
+            reader.subkey_list(u32_at(nk, 28), &mut children, false)?;
+        }
+        if children.len() != count {
+            return Err(cell_error(at, "wrong number of subkeys"));
+        }
+        let mut found = None;
+        for child in children {
+            let nk = key(child)?;
+            let bytes = nk
+                .get(76..76 + u16_at(nk, 72) as usize)
+                .ok_or(cell_error(child, "bad name"))?;
+            let name = decode_name(bytes, u16_at(nk, 2) & KEY_COMP_NAME != 0)
+                .ok_or(cell_error(child, "bad name"))?;
+            if name.eq_ignore_ascii_case(part) && found.replace(child).is_some() {
+                return Err(cell_error(at, "ambiguous key"));
+            }
+        }
+        at = found.ok_or(cell_error(at, "missing key"))?;
+    }
+    let nk = key(at)?;
+    let count = u32_at(nk, 36) as usize;
+    if count == 0 || count > MAX_VALUES {
+        return Err(cell_error(at, "invalid value count"));
+    }
+    let (list, _) = reader.cell(u32_at(nk, 40))?;
+    let entries = list
+        .get(..count * 4)
+        .ok_or(cell_error(at, "short value list"))?;
+    let mut result = None;
+    for entry in entries.as_chunks::<4>().0 {
+        let item = reader.value(u32::from_le_bytes(*entry))?;
+        if item.name.eq_ignore_ascii_case(value) && result.replace(item).is_some() {
+            return Err(cell_error(at, "ambiguous value"));
+        }
+    }
+    result.ok_or(cell_error(at, "missing value"))
+}
+
+fn open(bytes: &[u8]) -> Result<(Reader<'_>, u32), HiveError> {
     if bytes.len() < BASE {
         return Err(HiveError::Invalid("shorter than a base block"));
     }
@@ -157,14 +219,14 @@ pub fn read(bytes: &[u8]) -> Result<Key, HiveError> {
         at += length;
     }
 
-    let mut reader = Reader {
+    let reader = Reader {
         bytes,
         bins,
         minor,
         keys: HashSet::new(),
         values: 0,
     };
-    reader.key(u32_at(base, 36), 0)
+    Ok((reader, u32_at(base, 36)))
 }
 
 impl<'a> Reader<'a> {

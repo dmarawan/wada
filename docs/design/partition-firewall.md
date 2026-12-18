@@ -390,6 +390,46 @@ near-native performance.
    loss or over 20% p99 regression versus plain virtio. These are proposed
    investigation thresholds. Never trade away flushes to meet them.
 
+### First CI results
+
+T32's `firewall-fio` job boots one small Linux guest twice on the same 256 MiB
+disposable image: once on a plain loop device and once through a dm-linear map
+of that loop (the firewall's data path). It also runs the same jobs natively on
+the runner. Run of 2026-12-17 on a hosted Ubuntu runner, fio libaio with direct
+I/O, 1-second warm-up and 3-second runs (shorter than the protocol above). MiB/s
+for the 1 MiB jobs, IOPS for the 4 KiB jobs, p99 completion latency in µs:
+
+| Job | Plain loop | dm-linear | dm / plain |
+|---|---|---|---|
+| 1 MiB read, depth 1 | 820 MiB/s, p99 30 | 936 MiB/s, p99 12 | 1.14 |
+| 1 MiB write, depth 1 | 1992 MiB/s, p99 545 | 2026 MiB/s, p99 553 | 1.02 |
+| 4 KiB random read, depth 1 | 8974 IOPS, p99 210 | 9220 IOPS, p99 173 | 1.03 |
+| 4 KiB random write, depth 1 | 8169 IOPS, p99 218 | 8549 IOPS, p99 169 | 1.05 |
+| 4 KiB 70/30 mixed, depth 1 | 7713 IOPS, p99 289 | 8307 IOPS, p99 171 | 1.08 |
+| 1 MiB read, depth 32 | 3748 MiB/s, p99 12255 | 3737 MiB/s, p99 11993 | 1.00 |
+| 1 MiB write, depth 32 | 2918 MiB/s, p99 19530 | 3099 MiB/s, p99 12780 | 1.06 |
+| 4 KiB random read, depth 32 | 22372 IOPS, p99 2179 | 22086 IOPS, p99 2114 | 0.99 |
+| 4 KiB random write, depth 32 | 19803 IOPS, p99 2474 | 20344 IOPS, p99 2277 | 1.03 |
+| 4 KiB 70/30 mixed, depth 32 | 19277 IOPS, p99 2638 | 20074 IOPS, p99 2245 | 1.04 |
+| 4 KiB writes, sync every 32 | 5340 IOPS, 501 syncs | 6391 IOPS, 599 syncs | 1.20 |
+
+What this shows: the dm-linear remap costs nothing measurable here. Every ratio
+is within run-to-run noise of 1.0, and none is below the 0.95 threshold above.
+
+What it does not show, yet:
+
+- **Near-native speed.** Hosted runners have no KVM, so the guest ran under TCG,
+  and the loop device's backing file sat in the host's page cache. The guest
+  numbers are therefore far above the runner's native disk (197 MiB/s 1 MiB
+  reads, 5834 random-read IOPS at depth 1) and the guest/native ratio means
+  nothing. The native-versus-VM comparison needs a real machine with KVM and
+  the full protocol (five 60-second runs per case).
+- **Windows.** The guest is a minimal Linux initramfs, not Windows with the
+  virtio-win driver.
+
+The raw fio JSON and guest consoles are uploaded as the job's
+`fio-json-and-guest-console` artifact on every run.
+
 ## Ownership from confirmation through recovery
 
 ### Privilege boundary

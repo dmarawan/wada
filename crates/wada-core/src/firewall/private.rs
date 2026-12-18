@@ -135,6 +135,36 @@ impl PrivateDir {
         FileIdentity::of(&self.dir)
     }
 
+    /// Reopen only a previously sealed OVMF store, relative to the
+    /// private directory. Its contents must be validated before use.
+    pub(crate) fn reopen_vars(&self) -> io::Result<PrivateFile> {
+        // SAFETY: openat returns a new fd or an error. O_NONBLOCK keeps a
+        // replaced FIFO from stalling startup before the type check.
+        let fd = check(unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                c"vars.fd".as_ptr(),
+                libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        })?;
+        let file = unsafe { File::from_raw_fd(fd) };
+        let m = file.metadata()?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.uid() != self.dir.metadata()?.uid()
+            || m.mode() & 0o7777 != 0o600
+            || m.len() != 0x84000
+        {
+            return Err(refuse("invalid variable store"));
+        }
+        Ok(PrivateFile {
+            identity: FileIdentity::of(&file)?,
+            file,
+            name: "vars.fd".into(),
+            writable: true,
+        })
+    }
+
     /// A generated GPT copy: written once, then readable only, mode 0400.
     pub fn create_read_only(&self, name: &str, bytes: &[u8]) -> io::Result<PrivateFile> {
         self.create(name, bytes, false)

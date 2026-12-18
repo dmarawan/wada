@@ -22,8 +22,16 @@ use thiserror::Error;
 
 use crate::guid::Guid;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "claimed-fixture"))]
+#[allow(
+    dead_code,
+    reason = "the CI service only needs the synthetic GPT store"
+)]
 pub(crate) mod fixture;
+#[cfg(feature = "claimed-fixture")]
+pub fn fixture_store(disk: Guid, esp: Guid, windows: Guid) -> Vec<u8> {
+    fixture::store(&fixture::windows(disk, esp, windows))
+}
 pub mod hive;
 
 use hive::{HiveError, Key};

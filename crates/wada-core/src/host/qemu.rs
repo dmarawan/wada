@@ -10,6 +10,7 @@ mod tests;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -178,7 +179,14 @@ impl Config {
         Ok(())
     }
 
-    fn arguments(self, backend: Backend, disk: RawFd, tpm: RawFd, code: &str) -> Vec<String> {
+    fn arguments(
+        self,
+        backend: Backend,
+        disk: RawFd,
+        tpm: RawFd,
+        qmp: RawFd,
+        code: &str,
+    ) -> Vec<String> {
         let driver = backend.driver();
         let (accel, cpu) = match backend {
             Backend::Kvm => ("kvm", "host"),
@@ -194,8 +202,11 @@ impl Config {
             "-nodefaults",
             "-no-user-config",
             "-S",
-            "-qmp",
-            "stdio",
+            // A socket chardev, unlike stdio, accepts descriptors (getfd).
+            "-chardev",
+            &format!("socket,id=qmp,fd={qmp}"),
+            "-mon",
+            "chardev=qmp,mode=control",
             "-machine",
             "q35",
             "-accel",
@@ -231,10 +242,38 @@ impl Config {
             "user,id=net,restrict=on",
             "-device",
             "virtio-net-pci,netdev=net,romfile=",
+            // Display, sound, pointer and agent go over SPICE. Its socket is
+            // reachable only by this account; the desktop user gets each
+            // channel as a descriptor the service passes (add_display_client).
+            "-spice",
+            "unix=on,addr=spice.sock,disable-ticketing=on,seamless-migration=off",
             "-device",
-            "virtio-vga",
-            "-vnc",
-            "unix:display.sock",
+            "qxl-vga,vgamem_mb=64",
+            "-device",
+            "qemu-xhci,id=xhci",
+            "-device",
+            "usb-tablet,bus=xhci.0",
+            "-audiodev",
+            "spice,id=audio",
+            "-device",
+            "ich9-intel-hda",
+            "-device",
+            "hda-duplex,audiodev=audio",
+            "-device",
+            "virtio-serial-pci",
+            "-chardev",
+            "spicevmc,id=vdagent,name=vdagent",
+            "-device",
+            "virtserialport,chardev=vdagent,name=com.redhat.spice.0",
+            // USB devices the person picks in the viewer, one per slot.
+            "-chardev",
+            "spicevmc,id=usb1,name=usbredir",
+            "-device",
+            "usb-redir,chardev=usb1,bus=xhci.0",
+            "-chardev",
+            "spicevmc,id=usb2,name=usbredir",
+            "-device",
+            "usb-redir,chardev=usb2,bus=xhci.0",
         ];
         args.into_iter().map(str::to_owned).collect()
     }
@@ -243,6 +282,36 @@ impl Config {
     /// Only the unprivileged supervisor may call this after confirmation,
     /// with a duplicate of a claimed firewall descriptor. The caller retains
     /// the claim. Restart/recovery of guest-modified state belongs to T32.
+    pub fn reopen_paused(self, dir: &PrivateDir, disk: &File, tpm_dir: &File) -> Result<Vm, Error> {
+        unprivileged()?;
+        #[cfg(feature = "claimed-fixture")]
+        let backend = Backend::ClaimedFixture;
+        #[cfg(not(feature = "claimed-fixture"))]
+        let backend = Backend::Kvm;
+        self.check_disk(disk, backend)?;
+        let vars = dir.reopen_vars()?;
+        let mut raw = vec![0; 0x84000];
+        vars.file().read_exact_at(&mut raw, 0)?;
+        ovmf::check(&raw, self.esp)?;
+        let cwd = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir.path())?;
+        let id = dir.identity()?;
+        let m = cwd.metadata()?;
+        if (id.device, id.inode) != (m.dev(), m.ino()) {
+            return Err(Error::State);
+        }
+        self.spawn(
+            cwd,
+            vars,
+            disk,
+            backend,
+            &firmware::discover()?.code,
+            tpm_dir,
+        )
+    }
+
     pub fn start_paused(self, dir: &PrivateDir, disk: &File, tpm_dir: &File) -> Result<Vm, Error> {
         self.start(dir, disk, Backend::Kvm, tpm_dir)
     }
@@ -329,12 +398,12 @@ impl Config {
         let (monitor, guest) = UnixStream::pair()?;
         monitor.set_read_timeout(Some(TIMEOUT))?;
         monitor.set_write_timeout(Some(TIMEOUT))?;
-        let (disk_fd, tpm_fd) = (disk.as_raw_fd(), control.as_raw_fd());
+        let (disk_fd, tpm_fd, qmp_fd) = (disk.as_raw_fd(), control.as_raw_fd(), guest.as_raw_fd());
         let mut command = Command::new(QEMU);
         command
-            .args(self.arguments(backend, disk_fd, tpm_fd, code))
-            .stdin(OwnedFd::from(guest.try_clone()?))
-            .stdout(OwnedFd::from(guest));
+            .args(self.arguments(backend, disk_fd, tpm_fd, qmp_fd, code))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
         #[cfg(test)]
         if matches!(backend, Backend::Fixture) {
             command.args(["-debugcon", "file:proof"]);
@@ -343,8 +412,9 @@ impl Config {
         if matches!(backend, Backend::ClaimedFixture) {
             command.args(["-debugcon", "file:proof"]);
         }
-        let qemu = ChildGuard::spawn(command, &cwd, [disk_fd, tpm_fd])?;
+        let qemu = ChildGuard::spawn(command, &cwd, [disk_fd, tpm_fd, qmp_fd])?;
         drop(control);
+        drop(guest);
         let mut vm = Vm {
             qemu,
             tpm,
@@ -352,6 +422,8 @@ impl Config {
             cwd,
             vars,
             paused: true,
+            guest_shutdown: false,
+            io_error: false,
         };
         if vm.message()?.get("QMP").is_none() {
             return Err(Error::Monitor);
@@ -430,6 +502,8 @@ pub struct Vm {
     cwd: File,
     vars: PrivateFile,
     paused: bool,
+    guest_shutdown: bool,
+    io_error: bool,
 }
 
 impl Vm {
@@ -476,15 +550,120 @@ impl Vm {
 
     fn execute(&mut self, command: &'static str) -> Result<Value, Error> {
         writeln!(self.monitor.get_mut(), "{{\"execute\":\"{command}\"}}")?;
+        self.reply()
+    }
+
+    fn reply(&mut self) -> Result<Value, Error> {
         loop {
             let mut message = self.message()?;
             if message.get("return").is_some() {
                 return Ok(message["return"].take());
             }
-            if message.get("event").is_none() || message["event"] == "BLOCK_IO_ERROR" {
+            if !self.event(&message) {
                 return Err(Error::Monitor);
             }
         }
+    }
+
+    /// Record a monitor event. False for a block error or a message that is
+    /// not an event, which the caller must treat as a failure.
+    fn event(&mut self, message: &Value) -> bool {
+        if message["event"] == "BLOCK_IO_ERROR" {
+            self.io_error = true;
+        }
+        if message["event"] == "SHUTDOWN"
+            && message["data"]["guest"] == true
+            && message["data"]["reason"] == "guest-shutdown"
+        {
+            self.guest_shutdown = true;
+        }
+        message.get("event").is_some() && !self.io_error
+    }
+
+    /// After QEMU closed its end of the monitor, read every event it sent
+    /// before closing, up to end of file. QEMU closes the monitor while it
+    /// exits, so this can run before the process is reaped.
+    fn drain(&mut self) -> Result<(), Error> {
+        loop {
+            let mut line = String::new();
+            if self.monitor.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            let message = serde_json::from_str(&line).map_err(|_| Error::Monitor)?;
+            if !self.event(&message) {
+                return Err(Error::Monitor);
+            }
+        }
+    }
+
+    /// A clean exit requires QMP evidence of guest shutdown and both
+    /// children exiting successfully. Fail closed on ambiguous block errors.
+    pub fn supervise(&mut self, power_button: bool) -> Result<bool, Error> {
+        if self.paused {
+            return Err(Error::Monitor);
+        }
+        if !self.guest_shutdown {
+            let response = self.execute(if power_button {
+                "system_powerdown"
+            } else {
+                "query-status"
+            });
+            if self.io_error {
+                return Err(Error::Monitor);
+            }
+            match response {
+                // The guest may power off between our command and its reply:
+                // QEMU then closes the monitor (EPIPE or end of file) while
+                // its last events are still unread. Read them all before
+                // deciding, whether or not the process has been reaped yet.
+                Err(error) => {
+                    self.drain()?;
+                    if !self.guest_shutdown {
+                        return Err(error);
+                    }
+                }
+                Ok(status) if !self.guest_shutdown => {
+                    if !power_button && status["running"] != true {
+                        return Err(Error::Monitor);
+                    }
+                    if self.tpm.0.try_wait()?.is_some() {
+                        return Err(Error::Tpm);
+                    }
+                    return Ok(false);
+                }
+                Ok(_) => (),
+            }
+        }
+        let until = std::time::Instant::now() + TIMEOUT;
+        while std::time::Instant::now() < until {
+            if let Some(status) = self.try_wait()? {
+                return if status.success() {
+                    Ok(true)
+                } else {
+                    Err(Error::Monitor)
+                };
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(Error::Monitor)
+    }
+
+    /// Add one SPICE channel connection for the desktop viewer. The caller
+    /// keeps the other end of `client`. Never after the guest shut down.
+    pub fn add_display_client(&mut self, client: OwnedFd) -> Result<(), Error> {
+        if self.guest_shutdown {
+            return Err(Error::Monitor);
+        }
+        let getfd = b"{\"execute\":\"getfd\",\"arguments\":{\"fdname\":\"viewer\"}}\n";
+        super::fdpass::send(self.monitor.get_ref(), getfd, client.as_raw_fd())?;
+        drop(client);
+        self.reply()?;
+        writeln!(
+            self.monitor.get_mut(),
+            "{{\"execute\":\"add_client\",\"arguments\":{{\"protocol\":\"spice\",\"fdname\":\"viewer\",\"skipauth\":true,\"tls\":false}}}}"
+        )?;
+        self.reply()?;
+        Ok(())
     }
 
     /// Release the initially parked CPUs once, after the supervisor's final checks.

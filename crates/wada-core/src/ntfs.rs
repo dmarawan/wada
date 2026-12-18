@@ -179,6 +179,51 @@ pub fn inspect<R: Read + Seek>(reader: &mut R, offset: u64, size: u64) -> Result
     })
 }
 
+/// Read only fixed native preparation evidence. No mount, registry
+/// replay, reparse points or guest-controlled host filesystem paths.
+pub fn preparation_file<R: Read + Seek>(
+    reader: &mut R,
+    offset: u64,
+    size: u64,
+    parts: &[&str],
+) -> Result<Vec<u8>> {
+    if parts.is_empty()
+        || parts.len() > 8
+        || parts.iter().any(|name| {
+            name.is_empty()
+                || matches!(*name, "." | "..")
+                || !name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+    {
+        return Err(NtfsError::Unsupported("invalid evidence path"));
+    }
+    let mut vol = Volume::open(reader, offset, size)?;
+    let mut record = vol.record(ROOT_RECORD)?;
+    for (i, name) in parts.iter().enumerate() {
+        let entries = vol.root_entries(&record)?;
+        record = vol
+            .find_child(record.number, &entries, name, i + 1 != parts.len())?
+            .ok_or(NtfsError::Corrupt("missing preparation file or directory"))?;
+        if record.attributes()?.iter().any(|a| a.ty == 0xc0) {
+            return Err(NtfsError::Unsupported("reparse point in preparation path"));
+        }
+    }
+    let data = vol
+        .data(&record, ATTR_DATA, "")?
+        .ok_or(NtfsError::Corrupt("missing evidence data"))?;
+    if data.len() == 0 || data.len() > 512 << 20 {
+        return Err(NtfsError::Unsupported("preparation file size"));
+    }
+    let mut bytes = Vec::with_capacity(data.len() as usize);
+    while bytes.len() < data.len() as usize {
+        let n = (data.len() as usize - bytes.len()).min(MAX_READ);
+        bytes.extend(vol.read_data(&data, bytes.len() as u64, n)?);
+    }
+    Ok(bytes)
+}
+
 /// Hibernation signatures. Lower case ones come from older Windows versions;
 /// `RSTR` marks an image that is being resumed. `wake` is not here: Windows
 /// writes it after it has resumed, so the image is stale, not pending (ntfs-3g
@@ -513,22 +558,30 @@ impl<'r, R: Read + Seek> Volume<'r, R> {
         Ok(entries)
     }
 
-    /// Finds `name` (any case) in the root and returns its MFT record, after
-    /// checking that the record really is that file, in use, in the root.
     fn find_in_root(
         &mut self,
         entries: &[Entry],
         name: &str,
         directory: bool,
     ) -> Result<Option<Record>> {
-        let mut tried = Vec::new();
+        self.find_child(ROOT_RECORD, entries, name, directory)
+    }
+
+    fn find_child(
+        &mut self,
+        parent: u64,
+        entries: &[Entry],
+        name: &str,
+        directory: bool,
+    ) -> Result<Option<Record>> {
+        let mut tried = std::collections::HashSet::new();
+        let mut found = None;
         for entry in entries.iter().filter(|e| e.name.eq_ignore_ascii_case(name)) {
             let number = entry.reference & 0x0000_FFFF_FFFF_FFFF;
             let sequence = (entry.reference >> 48) as u16;
-            if tried.contains(&number) {
+            if !tried.insert(entry.reference) {
                 continue;
             }
-            tried.push(number);
             let record = self.record(number)?;
             let is_dir = record.flags & RECORD_IS_DIRECTORY != 0;
             if record.flags & RECORD_IN_USE == 0
@@ -538,11 +591,14 @@ impl<'r, R: Read + Seek> Volume<'r, R> {
             {
                 continue;
             }
-            if record.has_name_in_root(name)? {
-                return Ok(Some(record));
+            if record.has_name_in(parent, name)? {
+                if found.is_some() {
+                    return Err(NtfsError::Corrupt("ambiguous file name"));
+                }
+                found = Some(record);
             }
         }
-        Ok(None)
+        Ok(found)
     }
 
     fn hiberfil_header(&mut self, file: &Record) -> Result<Hiberfil> {
@@ -681,8 +737,8 @@ impl Record {
         Err(NtfsError::Corrupt("an MFT record has no end marker"))
     }
 
-    /// The record has a `$FILE_NAME` called `name` (any case) in the root.
-    fn has_name_in_root(&self, name: &str) -> Result<bool> {
+    /// The record has a `$FILE_NAME` called `name` in the expected directory.
+    fn has_name_in(&self, directory: u64, name: &str) -> Result<bool> {
         for attr in self.attributes()? {
             if attr.ty != ATTR_FILE_NAME {
                 continue;
@@ -691,8 +747,7 @@ impl Record {
                 return Err(NtfsError::Corrupt("a file name is not resident"));
             };
             let (parent, file_name) = file_name(value)?;
-            if parent & 0x0000_FFFF_FFFF_FFFF == ROOT_RECORD && file_name.eq_ignore_ascii_case(name)
-            {
+            if parent & 0x0000_FFFF_FFFF_FFFF == directory && file_name.eq_ignore_ascii_case(name) {
                 return Ok(true);
             }
         }

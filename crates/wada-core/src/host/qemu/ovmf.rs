@@ -83,6 +83,57 @@ pub(super) fn seed(template: &mut [u8], esp: BootTarget) -> Result<(), Error> {
     Ok(())
 }
 
+/// Accept only an intact authenticated-variable store that still boots the
+/// exact private ESP first. Never repair a guest-changed boot entry.
+pub(super) fn check(bytes: &[u8], esp: BootTarget) -> Result<(), Error> {
+    const END: usize = 0x40000;
+    if bytes.len() != 0x84000
+        || &bytes[40..44] != b"_FVH"
+        || &bytes[72..88] != STORE.as_bytes()
+        || bytes[88..92] != ((END - 72) as u32).to_le_bytes()
+        || bytes[92..94] != [0x5a, 0xfe]
+    {
+        return Err(Error::Firmware);
+    }
+    let mut at = 100;
+    let (mut option, mut order) = (false, false);
+    while at < END && bytes[at] != 0xff {
+        let head = bytes.get(at..at + 60).ok_or(Error::Firmware)?;
+        if head[..2] != [0xaa, 0x55] {
+            return Err(Error::Firmware);
+        }
+        let len = |p: usize| {
+            u32::from_le_bytes([head[p], head[p + 1], head[p + 2], head[p + 3]]) as usize
+        };
+        let (n, d) = (len(36), len(40));
+        if n < 2 || !n.is_multiple_of(2) || n > END || d > END || at + 60 + n + d > END {
+            return Err(Error::Firmware);
+        }
+        let name = &bytes[at + 60..at + 60 + n];
+        let data = &bytes[at + 60 + n..at + 60 + n + d];
+        if head[2] == 0x3f && &head[44..60] == GLOBAL.as_bytes() {
+            if name == utf16("Boot0000") {
+                if option || data != load_option(esp) {
+                    return Err(Error::Firmware);
+                }
+                option = true;
+            } else if name == utf16("BootOrder") {
+                if order || !data.starts_with(&[0, 0]) || !d.is_multiple_of(2) {
+                    return Err(Error::Firmware);
+                }
+                order = true;
+            } else if name == utf16("BootNext") {
+                return Err(Error::Firmware);
+            }
+        }
+        at = (at + 60 + n + d).next_multiple_of(4);
+    }
+    if !option || !order || bytes[at..END].iter().any(|b| *b != 0xff) {
+        return Err(Error::Firmware);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

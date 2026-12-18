@@ -1,14 +1,23 @@
-# Linux firewall service (T31, for review)
+# Linux firewall service
 
 After confirmation the supervisor stages private metadata, binds the pinned
 files with LOOP_CONFIGURE, loads an inactive dm table and claims the active
 output exclusively. A worker drops supplementary groups and changes to the
 dedicated unprivileged `wada-vm` account before starting swtpm and QEMU.
 The service checks the claimed file description with KCMP_FILE and repeats
-admission while QEMU is paused. This phase stops at `Paused`. Use `stop`
-for checked release. A failed activation, drift or unverified
+admission while QEMU is paused. After the final checks
+it records `Running` and resumes the guest (T32). When Windows shuts down,
+or `stop` presses the VM's power button, the service syncs the disk,
+seals the firmware variables and TPM state for the next boot, and releases
+the mapping. A failed activation, drift or unverified
 release leaves the disk guarded for recovery. Never remove a map by name
 alone. The kernel loop and dm modules must be available before start.
+
+The VM's display, sound and USB redirection go over SPICE (T44). The SPICE
+socket stays in the `wada-vm`-owned state directory. `wada view` gets each
+channel from the service as a passed socket and shows it with
+`remote-viewer` in the desktop session; see
+[docs/design/desktop-display.md](../docs/design/desktop-display.md).
 
 ## Package layout
 
@@ -33,8 +42,9 @@ initramfs where applicable. Do not deploy for live guests until that ordering
 and the T30 claims have been qualified.
 
 Provision a locked system user `wada-vm` with KVM access via its primary
-group, no disk group, no login shell and no other processes. Install QEMU,
-OVMF, swtpm and a kernel with kcmp support. Build without the test-only
+group, no disk group, no login shell and no other processes. Install QEMU
+with its SPICE modules, OVMF, swtpm and a kernel with kcmp support. Install
+virt-viewer for `remote-viewer` on the desktop. Build without the test-only
 `claimed-fixture` feature. The supervisor keeps the VM state parent
 `/var/lib/wada/vms` and the TPM state parent `/var/lib/swtpm/wada` root-only.
 Only each new 0700 leaf belongs to the worker. Ubuntu confines swtpm to
@@ -45,8 +55,16 @@ chooses the state paths.
 
 ## Enrollment and protocol
 
-Provision records out of band from administrator-verified boot records.
-The caller cannot register a disk. Each root-owned 0600 file under
+Create records with `sudo wada enroll` (T43). It finds the clean,
+unmounted Windows system volumes, shows what the VM will and will not
+reach, and runs `/usr/libexec/wada-service --enroll` as root. That mode
+builds the private ESP with T7 and writes the record, then runs the same
+survey a launch runs and removes both files if it fails. It only reads the
+disk. `sudo wada enroll --remove <id>` undoes an enrollment unless a
+session of it is unfinished; the VM's firmware variables and TPM state are
+kept. `/etc/wada/enrolled/<id>` (0644) is an index that lets `wada start`
+find the caller's enrollment; the service never reads it. The socket
+caller cannot register a disk. Each root-owned 0600 file under
 `/etc/wada/installations` has a random 32-character lowercase hex name.
 Its JSON fields are as follows.
 

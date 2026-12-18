@@ -18,19 +18,30 @@ use wada_core::{
 #[derive(Serialize, Deserialize)]
 struct Boot {
     tpm_fd: i32,
+    reuse: bool,
     geometry: [u64; 3],
     slot: u32,
     first: u64,
     blocks: u64,
     guid: [u8; 16],
+    memory_mib: u32,
+    vcpus: u8,
+}
+
+/// The VM's memory and CPUs, from the consented plan.
+#[derive(Clone, Copy)]
+pub struct Size {
+    pub memory_mib: u32,
+    pub vcpus: u8,
 }
 
 impl Boot {
-    fn config(self) -> Config {
+    fn config(self) -> Result<Config> {
         let [bytes, logical, physical] = self.geometry;
-        Config {
-            memory_mib: 2048,
-            vcpus: 2,
+        ensure!((256..=1 << 20).contains(&self.memory_mib) && (1..=64).contains(&self.vcpus));
+        Ok(Config {
+            memory_mib: self.memory_mib,
+            vcpus: self.vcpus,
             geometry: Geometry {
                 bytes,
                 logical,
@@ -43,7 +54,7 @@ impl Boot {
                 blocks: self.blocks,
                 guid: Guid::from_bytes(self.guid),
             },
-        }
+        })
     }
 }
 
@@ -103,12 +114,18 @@ pub(super) fn run() -> Result<()> {
     ensure!(fd >= 3);
     // SAFETY: the successful duplication returned a fresh descriptor.
     let tpm = unsafe { File::from_raw_fd(fd) };
-    let config = boot.config();
+    let reuse = boot.reuse;
+    let config = boot.config()?;
     let dir = PrivateDir::open(Path::new("."))?;
-    #[cfg(not(feature = "claimed-fixture"))]
-    let vm = config.start_paused(&dir, &disk, &tpm)?;
-    #[cfg(feature = "claimed-fixture")]
-    let mut vm = config.start_claimed_fixture(&dir, &disk, &tpm)?;
+    let mut vm = if reuse {
+        config.reopen_paused(&dir, &disk, &tpm)?
+    } else {
+        #[cfg(not(feature = "claimed-fixture"))]
+        let vm = config.start_paused(&dir, &disk, &tpm)?;
+        #[cfg(feature = "claimed-fixture")]
+        let vm = config.start_claimed_fixture(&dir, &disk, &tpm)?;
+        vm
+    };
     send(&mut control, &vm.pid())?;
     let request: String = receive(&mut control)?;
     #[cfg(feature = "claimed-fixture")]
@@ -121,7 +138,32 @@ pub(super) fn run() -> Result<()> {
     } else {
         request
     };
-    ensure!(request == "stop-paused");
+    if request == "resume" {
+        vm.resume()?;
+        send(&mut control, &true)?;
+        control.set_read_timeout(Some(Duration::from_secs(30)))?;
+        loop {
+            let cmd: String = receive(&mut control)?;
+            if cmd == "display" {
+                let mut tag = [0];
+                let (n, fd) = wada_core::host::fdpass::recv(&control, &mut tag)?;
+                ensure!(n == 1 && tag == *b"d");
+                // A refused viewer never stops the guest. A block error or
+                // shutdown seen meanwhile is kept for the next poll.
+                let added = vm.add_display_client(fd.context("no viewer descriptor")?);
+                send(&mut control, &added.is_ok())?;
+                continue;
+            }
+            ensure!(matches!(cmd.as_str(), "poll" | "power"));
+            let stopped = vm.supervise(cmd == "power")?;
+            if stopped {
+                break;
+            }
+            send(&mut control, &false)?;
+        }
+    } else {
+        ensure!(request == "stop-paused");
+    }
     drop(vm);
     send(&mut control, &true)
 }
@@ -143,16 +185,22 @@ pub(super) struct Worker {
     pid: u32,
 }
 
-fn state_dir(state: &Path, uid: u32, gid: u32) -> Result<File> {
+fn state_dir(state: &Path, uid: u32, gid: u32, reuse: bool) -> Result<File> {
     let parent = state.parent().context("state parent")?;
     let _private = PrivateDir::open(parent)?;
-    DirBuilder::new().mode(0o700).create(state)?;
+    if !reuse {
+        DirBuilder::new().mode(0o700).create(state)?;
+    }
     let cwd = File::options()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(state)?;
     // SAFETY: change ownership of the freshly created leaf only.
-    ensure!(unsafe { libc::fchown(cwd.as_raw_fd(), uid, gid) } == 0);
+    if !reuse {
+        ensure!(unsafe { libc::fchown(cwd.as_raw_fd(), uid, gid) } == 0);
+    }
+    let meta = cwd.metadata()?;
+    ensure!(meta.uid() == uid && meta.gid() == gid && meta.mode() & 0o7777 == 0o700);
     cwd.sync_all()?;
     registry::sync_dir(state.parent().context("state parent")?)?;
     Ok(cwd)
@@ -164,6 +212,8 @@ impl Worker {
         esp: PrivateEsp,
         disk: &File,
         state: &Path,
+        prior: Option<&str>,
+        size: Size,
     ) -> Result<Self> {
         let g = layout.kernel().geometry;
         let slot = layout
@@ -174,19 +224,26 @@ impl Worker {
             .context("ESP slot")?;
         let uid = account("-u")?;
         let gid = account("-g")?;
-        let cwd = state_dir(state, uid, gid)?;
+        let reuse = prior.is_some();
+        if let Some(prior) = prior {
+            ensure!(seal(state)? == prior, "stale VM generation");
+        }
+        let cwd = state_dir(state, uid, gid, reuse)?;
         let tpm_path =
             Path::new("/var/lib/swtpm/wada").join(state.file_name().context("session id")?);
-        let tpm = state_dir(&tpm_path, uid, gid)?;
+        let tpm = state_dir(&tpm_path, uid, gid, reuse)?;
         let tpm_fd = tpm.as_raw_fd();
         ensure!(tpm_fd >= 3);
         let boot = Boot {
             tpm_fd,
+            reuse,
             geometry: [g.bytes, g.logical, g.physical],
             slot: esp.slot,
             first: slot.first_lba,
             blocks: slot.last_lba - slot.first_lba + 1,
             guid: *esp.guid.as_bytes(),
+            memory_mib: size.memory_mib,
+            vcpus: size.vcpus,
         };
         let (control, child) = UnixStream::pair()?;
         control.set_read_timeout(Some(Duration::from_secs(45)))?;
@@ -294,6 +351,34 @@ impl Worker {
         Ok(())
     }
 
+    /// Hand QEMU one end of a new display connection for the viewer.
+    pub fn display(&mut self, client: OwnedFd) -> Result<()> {
+        send(&mut self.control, &"display")?;
+        wada_core::host::fdpass::send(&self.control, b"d", client.as_raw_fd())?;
+        drop(client);
+        ensure!(
+            receive::<bool>(&mut self.control)?,
+            "QEMU refused the viewer"
+        );
+        Ok(())
+    }
+
+    pub fn resume(&mut self) -> Result<()> {
+        send(&mut self.control, &"resume")?;
+        ensure!(receive::<bool>(&mut self.control)?);
+        Ok(())
+    }
+
+    pub fn poll(&mut self, power: bool) -> Result<bool> {
+        send(&mut self.control, &if power { "power" } else { "poll" })?;
+        let done = receive::<bool>(&mut self.control)?;
+        if done {
+            ensure!(self.child.wait()?.success());
+        }
+        Ok(done)
+    }
+
+    #[cfg(all(test, feature = "claimed-fixture"))]
     pub fn close(mut self) -> Result<()> {
         send(&mut self.control, &"stop-paused")?;
         ensure!(receive::<bool>(&mut self.control)?);
@@ -309,4 +394,33 @@ impl Drop for Worker {
             let _ = self.child.wait();
         }
     }
+}
+
+/// Seal the exact committed variable store and TPM generation. Never follow
+/// a link or read a socket, device or unexpected guest-controlled file.
+pub(super) fn seal(state: &Path) -> Result<String> {
+    let tpm = Path::new("/var/lib/swtpm/wada").join(state.file_name().context("session id")?);
+    let uid = account("-u")?;
+    let mut hash = Sha256::new();
+    for (base, name) in [(state, "vars.fd"), (tpm.as_path(), "tpm2-00.permall")] {
+        let parent = fs::symlink_metadata(base)?;
+        ensure!(parent.is_dir() && parent.uid() == uid && parent.mode() & 0o7777 == 0o700);
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(base.join(name))?;
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file()
+                && m.uid() == uid
+                && m.nlink() == 1
+                && m.mode() & 0o077 == 0
+                && (1..=16 << 20).contains(&m.len())
+        );
+        file.sync_all()?;
+        registry::sync_dir(base)?;
+        hash.update(m.len().to_le_bytes());
+        ensure!(io::copy(&mut (&mut file).take(m.len() + 1), &mut hash)? == m.len());
+    }
+    Ok(format!("{:x}", hash.finalize()))
 }

@@ -83,7 +83,7 @@ jobs:
       - name: Install the firmware and disposable EFI probe toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 ovmf swtpm mtools clang lld
+          sudo apt-get install -y qemu-system-x86 qemu-system-modules-spice ovmf swtpm mtools clang lld
       - name: Boot the descriptor-backed image twice without privileges
         run: cargo test --locked -p wada-core --lib host::qemu::tests::boot_ovmf -- --ignored --exact --nocapture
 
@@ -303,7 +303,7 @@ jobs:
       - name: Install fixture tools and Wada synthetic device rules on a fresh runner
         run: |
           sudo apt-get update
-          sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs dmsetup util-linux udev jq qemu-system-x86 swtpm ovmf clang lld mtools strace
+          sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs dmsetup util-linux udev jq qemu-system-x86 qemu-system-modules-spice swtpm ovmf clang lld mtools strace
           sudo modprobe loop
           sudo modprobe dm_mod
           sudo mkdir -m 0700 /var/lib/wada /var/lib/wada/private /var/lib/wada/vms
@@ -318,7 +318,7 @@ jobs:
           cargo build --locked -p wada-service --features claimed-fixture
           sudo install -Dm755 target/debug/wada-service /usr/libexec/wada-service
           binary=$(cargo test --locked -p wada-service --features claimed-fixture --no-run --message-format=json |
-            jq -r 'select(.target.name == "wada-service" and .executable != null) | .executable')
+            jq -r 'select(.target.name == "wada-service" and .profile.test and .executable != null) | .executable')
           test -x "$binary"
           test "$("$binary" --list | grep -c '^linux::mapping::tests::claimed_fixture: test$')" = 1
           sudo env WADA_FIXTURE_WORKER=/usr/libexec/wada-service WADA_MAPPING_TESTS=1 "$binary" --ignored --exact linux::mapping::tests::claimed_fixture --nocapture
@@ -352,3 +352,35 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Discover Arch firmware and seed the packaged variable template
         run: cargo test --locked -p wada-core --lib host::qemu::firmware::tests::arch_blank_template -- --exact
+
+  firewall-fio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build a disposable initramfs and measure native file I/O
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fio busybox-static qemu-system-x86 cpio dmsetup jq zstd
+          sudo modprobe loop
+          sudo modprobe dm_mod
+          bash crates/wada-service/tests/fio/build.sh
+      - name: Compare the same guest on a loop and through dm-linear
+        run: |
+          set -eo pipefail
+          binary=$(cargo test --locked -p wada-service --test firewall_fio --no-run --message-format=json |
+            jq -r 'select(.target.name == "firewall_fio" and .executable != null) | .executable')
+          test -x "$binary"
+          sudo env WADA_FIO_TEST=1 "$binary" --ignored --exact fio_control --nocapture
+          cd "$RUNNER_TEMP"
+          python3 "$GITHUB_WORKSPACE/crates/wada-service/tests/fio/report.py" native.log /run/wada-fio/{plain,linear}.log
+      - name: Show guest boot errors
+        if: failure()
+        run: sudo tail -n 40 /run/wada-fio/*.log || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fio-json-and-guest-console
+          path: |
+            ${{ runner.temp }}/native.log
+            /run/wada-fio/*.log
