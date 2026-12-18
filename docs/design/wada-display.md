@@ -38,6 +38,20 @@ The [GPU-P results](hyperv-gpu-p.md#results) establish DKMS builds and
 driver package availability. GPU composition, readback speed and end-to-end
 latency on the GTX 1650 remain unmeasured.
 
+## First version: stock Hyprland
+
+Before the private Hyprland build exists, `wada-display session` serves a
+headless output of the running Hyprland as an ordinary Wayland client. It
+copies frames with wlr-screencopy (with damage) and plays input through
+the virtual keyboard and virtual pointer protocols. wlr-output-management
+gives the output the viewer's exact size at scale 1. This needs no
+patched packages. Composition still happens wherever Hyprland renders,
+which under Hyper-V is llvmpipe today, so it does not replace the GPU
+work below. The protocol, the viewer and the lock-on-disconnect rule are
+the same. Known gaps: one keyboard layout group, a shared display service
+key that `wada remove` leaves in place, and a viewer that runs with the
+same rights as `wada start`.
+
 ## What carries over from hyprland-wsl
 
 The [source review](hyperv-gpu-p.md#what-the-wsl-implementation-changes)

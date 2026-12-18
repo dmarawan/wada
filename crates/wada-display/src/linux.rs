@@ -135,6 +135,79 @@ fn bench(mode: Mode) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("sender panicked"))?
 }
 
+// Hyprland's main keyboard layout, so typed text matches the desktop.
+fn layout() -> (String, String) {
+    let found = std::process::Command::new("hyprctl")
+        .args(["-j", "devices"])
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| {
+            let keyboards = v.get("keyboards")?.as_array()?.clone();
+            let k = keyboards
+                .iter()
+                .find(|k| k.get("main").and_then(|m| m.as_bool()) == Some(true))
+                .or(keyboards.first())?
+                .clone();
+            Some((
+                k.get("layout")?.as_str()?.to_owned(),
+                k.get("variant")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+            ))
+        });
+    found.unwrap_or(("us".into(), String::new()))
+}
+
+/// Serve the desktop to the Wada window until stopped. Each time a viewer
+/// goes away the session is locked, so the next one starts at the lock
+/// screen.
+fn session(args: &[String]) -> Result<()> {
+    let mut output = "WADA-1".to_owned();
+    let mut lock = Some("loginctl lock-session".to_owned());
+    let (mut layout, mut variant) = layout();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut value = || it.next().cloned().context("missing value");
+        match a.as_str() {
+            "--output" => output = value()?,
+            "--layout" => layout = value()?,
+            "--variant" => variant = value()?,
+            "--lock" => lock = Some(value()?),
+            "--no-lock" => lock = None,
+            _ => bail!("unknown option {a}"),
+        }
+    }
+    let create = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").map(|_| {
+        ["hyprctl", "output", "create", "headless", &output]
+            .map(String::from)
+            .to_vec()
+    });
+    let keymap = crate::wayland::keymap(&layout, &variant)?;
+    let mut desktop = crate::wayland::Desktop::connect(&output, create.as_deref(), &keymap)?;
+    eprintln!("Serving {output} to the Wada window. Stop with Ctrl+C.");
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let Ok(stream) = connect() else {
+            thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_secs(10));
+            continue;
+        };
+        delay = Duration::from_secs(1);
+        eprintln!("Wada window connected.");
+        if let Err(err) = desktop.serve(stream) {
+            eprintln!("Wada window disconnected: {err:#}");
+        }
+        if let Some(cmd) = &lock {
+            let status = std::process::Command::new("sh").args(["-c", cmd]).status();
+            if !status.is_ok_and(|s| s.success()) {
+                bail!("could not lock the session with `{cmd}`, stopping");
+            }
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("send") => grid::serve(
@@ -153,6 +226,7 @@ pub fn run() -> Result<()> {
             }
             Ok(())
         }
-        _ => bail!("usage: wada-display send [pauses] | bench"),
+        Some("session") => session(&std::env::args().skip(2).collect::<Vec<_>>()),
+        _ => bail!("usage: wada-display session [options] | send [pauses] | bench"),
     }
 }

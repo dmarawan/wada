@@ -1,0 +1,102 @@
+use super::*;
+use std::os::unix::net::UnixStream;
+
+#[test]
+fn damage_is_clipped_to_the_output() {
+    let m = Mode {
+        width: 320,
+        height: 200,
+        hz: 60,
+    };
+    let r = |x, y, width, height| Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    assert_eq!(clip(r(300, 190, 50, 50), m), Some(r(300, 190, 20, 10)));
+    assert_eq!(clip(r(320, 0, 5, 5), m), None);
+    assert_eq!(clip(r(0, 0, u32::MAX, u32::MAX), m), Some(m.screen()));
+    assert_eq!(union(r(0, 0, 1, 1), r(5, 5, 1, 1)), r(0, 0, 6, 6));
+}
+
+// Read until `want` arrives, acknowledging frames on the way, as the
+// Windows viewer does.
+fn until(v: &mut Session, rx: &mut UnixStream, want: impl Fn(&Message) -> bool) -> Message {
+    loop {
+        let msg = v.receive(rx).unwrap();
+        if want(&msg) {
+            return msg;
+        }
+        if let Message::Frame(f) = &msg {
+            v.send(rx, &Message::Ack(f.sequence)).unwrap();
+        }
+    }
+}
+
+fn full(msg: &Message, m: Mode) -> bool {
+    matches!(msg, Message::Frame(f) if f.base == 0 && f.rects == [m.screen()])
+}
+
+/// Runs against a real compositor, e.g. headless sway, with
+/// WADA_TEST_OUTPUT naming an output that Wada may resize.
+#[test]
+#[ignore = "needs a Wayland compositor with wlr protocols"]
+fn compositor_round_trip() {
+    let output = std::env::var("WADA_TEST_OUTPUT").unwrap();
+    let mut desktop = Desktop::connect(&output, None, &keymap("us", "").unwrap()).unwrap();
+    let (mut rx, tx) = UnixStream::pair().unwrap();
+    let viewer = std::thread::spawn(move || {
+        let mut v = Session::new(Side::Viewer);
+        let m = Mode {
+            width: 640,
+            height: 400,
+            hz: 60,
+        };
+        v.send(&mut rx, &Message::Hello(m)).unwrap();
+        assert_eq!(v.receive(&mut rx).unwrap(), Message::Ready(m));
+        let Message::Frame(f) = until(&mut v, &mut rx, |x| full(x, m)) else {
+            unreachable!()
+        };
+        assert_eq!(f.pixels.len(), 640 * 400 * 4);
+        v.send(&mut rx, &Message::Ack(f.sequence)).unwrap();
+        for msg in [
+            Message::Focus(true),
+            Message::Pointer { x: 320, y: 200 },
+            Message::Button {
+                code: 0x110,
+                pressed: true,
+            },
+            Message::Key {
+                code: 42,
+                pressed: true,
+            },
+            Message::Key {
+                code: 30,
+                pressed: true,
+            },
+            Message::Wheel {
+                horizontal: false,
+                value: 120,
+            },
+        ] {
+            v.send(&mut rx, &msg).unwrap();
+        }
+        // Resizing releases the held button and keys on the guest.
+        let m = Mode {
+            width: 800,
+            height: 600,
+            hz: 30,
+        };
+        v.send(&mut rx, &Message::Resize(m)).unwrap();
+        until(&mut v, &mut rx, |x| *x == Message::Configured(m));
+        let Message::Frame(f) = until(&mut v, &mut rx, |x| matches!(x, Message::Frame(_))) else {
+            unreachable!()
+        };
+        assert_eq!(f.rects, [m.screen()]);
+        v.send(&mut rx, &Message::Ack(f.sequence)).unwrap();
+        v.send(&mut rx, &Message::Close).unwrap();
+    });
+    desktop.serve(tx).unwrap();
+    viewer.join().unwrap();
+}

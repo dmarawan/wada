@@ -466,6 +466,31 @@ fn open_window(id: &str) {
     }
 }
 
+// The viewer is its own process: closing it leaves Linux and its disk
+// running, and it can be opened again while the VM runs.
+fn open_display(vm: Guid) {
+    if testing() {
+        return;
+    }
+    let viewer = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join("wada-display.exe")))
+        .filter(|v| v.is_file());
+    let opened = viewer
+        .as_ref()
+        .is_some_and(|v| Command::new(v).arg(vm.to_string()).spawn().is_ok());
+    if opened {
+        println!(
+            "The Wada display window waits for Linux. In Linux run `wada-display session`, \
+             or enable it once with `systemctl --user enable --now wada-display`."
+        );
+    } else {
+        println!(
+            "Could not open the Wada display window: wada-display.exe should sit next to wada.exe."
+        );
+    }
+}
+
 fn to_vhdx(raw: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(raw.len() + (4 << 20));
     let seed = fingerprint(&[raw]);
@@ -592,6 +617,10 @@ pub(super) fn run(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome>
 fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
     check()?;
     let port = shared::port(id).context("this enrollment's id cannot be a vsock port")?;
+    ensure!(
+        !o.display || port != wada_core::display::PORT,
+        "this enrollment's disk port is the display's port; re-enroll to use --display"
+    );
     let identity = e.identity();
     let (disk, locks) = win::check_disk(&identity, &e.partitions)?;
     let plan = shared_plan(&disk, &e.partitions)?;
@@ -607,7 +636,7 @@ fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
     let boot = to_vhdx(&raw)?;
     drop(raw);
     let folder = dir(id);
-    let env = hyperv::script_env(
+    let mut env = hyperv::script_env(
         &settings(id, e)?,
         None,
         folder
@@ -615,6 +644,11 @@ fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
             .context("the VM folder's path is not Unicode")?,
         true,
     )?;
+    if o.display
+        && let Some((_, v)) = env.iter_mut().find(|(k, _)| *k == "WADA_HV_DISPLAY")
+    {
+        *v = hyperv::display_service();
+    }
     println!(
         "Memory: {} MiB, CPUs: {}, network: {}, GPU: {}",
         e.memory_mib,
@@ -701,6 +735,9 @@ fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
     }
     script_live(Action::Boot, &env).context("Hyper-V did not start Linux")?;
     open_window(id);
+    if o.display {
+        open_display(vm);
+    }
     println!(
         "Linux is running in Hyper-V, and Wada serves its disk. Keep this window open: if it \
          closes, Linux loses its disk. Shut Linux down from inside to end the session."

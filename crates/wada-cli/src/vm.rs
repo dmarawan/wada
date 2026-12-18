@@ -24,6 +24,10 @@ pub struct StartOptions {
     /// Open VMware full screen (Hyper-V's window has its own button). Windows host only.
     #[arg(long)]
     pub full_screen: bool,
+    /// Also open the Wada display window for Hyprland, beside Hyper-V's own window. Linux
+    /// serves it with `wada-display session`. Hyper-V with a shared disk only.
+    #[arg(long)]
+    pub display: bool,
 }
 
 #[derive(Args)]
