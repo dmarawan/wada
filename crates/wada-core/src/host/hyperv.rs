@@ -177,8 +177,17 @@ pub fn script_env(
                 String::new()
             },
         ),
+        // Set by `wada start --display`.
+        ("WADA_HV_DISPLAY", String::new()),
     ]);
     Ok(env)
+}
+
+/// The service key a Linux guest's display connection needs.
+pub fn display_service() -> String {
+    shared::service_id(crate::display::PORT)
+        .to_string()
+        .to_ascii_lowercase()
 }
 
 /// The VM's state from the output of [`Action::State`].
@@ -252,6 +261,8 @@ mod tests {
             get(&env, "WADA_HV_TRANSFER"),
             r"C:\ProgramData\Wada\hyperv\e1353b85\transfer.vhdx"
         );
+        assert_eq!(get(&env, "WADA_HV_DISPLAY"), "");
+        assert_eq!(display_service(), "57414441-facb-11e6-bd58-64006a7986d3");
         // Every variable the script reads is set, and nothing else.
         let mut read: Vec<&str> = SCRIPT
             .match_indices("$env:WADA_HV_")

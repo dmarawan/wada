@@ -644,9 +644,10 @@ fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
             .context("the VM folder's path is not Unicode")?,
         true,
     )?;
-    if o.display {
-        let service = shared::service_id(wada_core::display::PORT);
-        env.push(("WADA_HV_DISPLAY", service.to_string()));
+    if o.display
+        && let Some((_, v)) = env.iter_mut().find(|(k, _)| *k == "WADA_HV_DISPLAY")
+    {
+        *v = hyperv::display_service();
     }
     println!(
         "Memory: {} MiB, CPUs: {}, network: {}, GPU: {}",
