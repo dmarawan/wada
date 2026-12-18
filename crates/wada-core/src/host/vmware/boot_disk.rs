@@ -110,7 +110,31 @@ pub fn limine_conf(target: &BootTarget) -> Result<String, BootDiskError> {
 /// backup. The same target always gives the same bytes.
 pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
     let conf = limine_conf(target)?;
-    let sectors = DISK_BYTES / SECTOR;
+    disk(
+        &[
+            ("EFI/BOOT/BOOTX64.EFI", LIMINE),
+            ("EFI/BOOT/limine.conf", conf.as_bytes()),
+        ],
+        DISK_BYTES,
+    )
+}
+
+/// The smallest boot disk, in whole MiB, that holds `payload` bytes of
+/// files besides Limine, with room for FAT's own structures.
+pub fn disk_bytes_for(payload: u64) -> u64 {
+    let needed = payload + LIMINE.len() as u64 + payload / 32 + 8 * MIB;
+    needed.next_multiple_of(MIB).max(DISK_BYTES)
+}
+
+/// A boot disk of `bytes` (whole MiB, at least the default size): GPT, one
+/// ESP holding `files`, GPT backup.
+pub fn disk(files: &[(&str, &[u8])], bytes: u64) -> Result<Vec<u8>, BootDiskError> {
+    if bytes < DISK_BYTES || !bytes.is_multiple_of(MIB) {
+        return Err(BootDiskError::Gpt(format!(
+            "a boot disk of {bytes} bytes is not a whole number of MiB from 38 MiB"
+        )));
+    }
+    let sectors = bytes / SECTOR;
     let first = MIB / SECTOR;
     let last = sectors - 1 - first;
     let table = GptTable {
@@ -127,7 +151,7 @@ pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
         }],
     };
     let geometry = Geometry {
-        bytes: DISK_BYTES,
+        bytes,
         logical: SECTOR,
         physical: SECTOR,
         alignment_offset: 0,
@@ -142,15 +166,12 @@ pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
             hidden_sectors: first as u32,
             min_free_bytes: 0,
         },
-        &[
-            ("EFI/BOOT/BOOTX64.EFI", LIMINE),
-            ("EFI/BOOT/limine.conf", conf.as_bytes()),
-        ],
+        files,
     )?;
     let mut disk = primary;
     disk.extend_from_slice(&volume);
     disk.extend_from_slice(&backup);
-    debug_assert_eq!(disk.len() as u64, DISK_BYTES);
+    debug_assert_eq!(disk.len() as u64, bytes);
     Ok(disk)
 }
 

@@ -1,13 +1,15 @@
-//! `wada enroll --hyperv` and its `wada start` (mode A): Linux on a
-//! disk of its own runs in Hyper-V, with a share of the GPU. Hyper-V takes
-//! a physical disk only whole and only while Windows has it offline, so
-//! Wada takes the disk offline for the session and gives it back after.
-//! See docs/design/windows-host-hyperv.md.
+//! `wada enroll --hyperv` and its `wada start`: Linux in Hyper-V, with a
+//! share of the GPU. Hyper-V takes a physical disk only whole and only while
+//! Windows has it offline, so a disk of Linux's own goes offline for the
+//! session (mode A); on a disk Windows also uses, Wada serves Linux's
+//! partitions itself (mode B). See docs/design/windows-host-hyperv.md.
 
 use std::sync::OnceLock;
 
 use wada_core::guid::types;
-use wada_core::host::hyperv::{self, Action, BOOT_VHDX};
+use wada_core::host::hyperv::{self, Action, BOOT_VHDX, shared};
+use wada_core::host::windows::hvsock;
+use wada_core::limine::{self, NativeEntry};
 use wada_core::vhdx;
 
 use super::*;
@@ -198,18 +200,15 @@ pub(super) fn enroll(o: &EnrollOptions, disk: FoundDisk, id: &str, network: &str
         bytes: disk.geometry.bytes,
         serial: disk.serial.clone(),
     };
-    let (disk, volumes) = win::check_whole_disk(&identity)?;
-    let gpu = !o.no_gpu && !gpus.is_empty();
-    let e = Enrollment {
+    // Mode A when Windows does not use the disk at all; otherwise Wada
+    // serves Linux's partitions itself (mode B).
+    let whole = win::check_whole_disk(&identity);
+    let shared = whole.is_err();
+    let mut e = Enrollment {
         disk_guid: identity.disk_guid,
         bytes: identity.bytes,
-        serial: identity.serial,
-        partitions: disk
-            .table
-            .partitions
-            .iter()
-            .map(|p| p.unique_guid)
-            .collect(),
+        serial: identity.serial.clone(),
+        partitions: Vec::new(),
         memory_mib: o
             .memory
             .unwrap_or_else(|| default_memory(host_memory_mib()))
@@ -218,14 +217,56 @@ pub(super) fn enroll(o: &EnrollOptions, disk: FoundDisk, id: &str, network: &str
         cpus: o.cpus.unwrap_or_else(default_cpus),
         network: network.to_owned(),
         backend: Backend::Hyperv,
-        gpu,
+        gpu: !o.no_gpu && !gpus.is_empty(),
+        shared,
     };
+    match whole {
+        Ok((disk, volumes)) => {
+            e.partitions = disk
+                .table
+                .partitions
+                .iter()
+                .map(|p| p.unique_guid)
+                .collect();
+            describe(&disk, &[], &volumes);
+        }
+        Err(whole) => {
+            let approved: Vec<Guid> = linux_partitions(&disk)
+                .iter()
+                .map(|p| p.unique_guid)
+                .collect();
+            let (disk, locks) = win::check_disk(&identity, &approved).map_err(|err| {
+                anyhow::anyhow!(
+                    "Hyper-V cannot have this disk whole ({whole}), and Wada cannot serve \
+                     Linux's partitions on it either: {err}"
+                )
+            })?;
+            let plan = shared_plan(&disk, &approved)?;
+            println!(
+                "Windows uses this disk too ({whole}), so Wada serves Linux's partitions to \
+                 the VM itself."
+            );
+            super::describe(&disk, &approved, &plan, &locks, "Wada");
+            let port = shared::port(id).context("this enrollment's id cannot be a vsock port")?;
+            let (entry, files) = native_kernel(&disk, &approved)?;
+            let cmdline = shared::cmdline(&entry, &files, port)?;
+            println!(
+                "Boot: the PC's default Limine entry \"{}\", copied from the ESP before every \
+                 start, with the command line: {cmdline}",
+                entry.name
+            );
+            println!(
+                "Linux must have Wada's initramfs hook (wada prepare inside Linux) to reach \
+                 its disk; without it, it stops before it finds its root."
+            );
+            e.partitions = approved;
+        }
+    }
     let probe = hyperv::Disk {
         number: disk.number,
         bytes: disk.geometry.bytes,
     };
-    hyperv::script_env(&settings(id, &e)?, &probe, r"C:\", false)?;
-    describe(&disk, &[], &volumes);
+    hyperv::script_env(&settings(id, &e)?, Some(&probe), r"C:\", false)?;
     println!(
         "Memory: {} MiB, CPUs: {}, network: {}",
         e.memory_mib,
@@ -253,6 +294,65 @@ pub(super) fn enroll(o: &EnrollOptions, disk: FoundDisk, id: &str, network: &str
     }
     protect(&folder)?;
     save(id, &e)
+}
+
+/// The VMware plan of the approved partitions, which mode B serves.
+fn shared_plan(disk: &FoundDisk, approved: &[Guid]) -> Result<VmdkPlan> {
+    ensure!(
+        disk.geometry.logical == 512,
+        "the disk has {}-byte sectors; Wada serves only 512-byte-sector disks to Hyper-V",
+        disk.geometry.logical
+    );
+    let (head, tail) = win::read_metadata(disk)?;
+    Ok(vmdk::plan(
+        &disk.table,
+        disk.geometry,
+        approved,
+        head,
+        tail,
+    )?)
+}
+
+/// The PC's default Limine entry and its files, read from the shared ESP.
+fn native_kernel(disk: &FoundDisk, approved: &[Guid]) -> Result<(NativeEntry, Vec<Vec<u8>>)> {
+    let esp = disk
+        .table
+        .partitions
+        .iter()
+        .find(|p| p.type_guid == types::EFI_SYSTEM && approved.contains(&p.unique_guid))
+        .context("no EFI system partition is shared with the VM, so Wada has no kernel to boot")?;
+    let mut fat = win::open_fat(disk, esp.number).context("reading the shared ESP")?;
+    let mut search: Vec<String> = Vec::new();
+    // Limine looks next to its own executable first.
+    if let Ok(Some(options)) = win::firmware::boot_options()
+        && let Some(path) =
+            efi_boot::native_loader(&options, esp.unique_guid).and_then(|entry| entry.path.clone())
+        && let Some((dir, _)) = path.rsplit_once('/')
+    {
+        search.push(format!("{dir}/limine.conf"));
+    }
+    search.extend(limine::SEARCH.iter().map(|p| p.to_string()));
+    let (path, conf) = search
+        .iter()
+        .find_map(|path| {
+            let entry = fat.find(path).ok()?;
+            let text = String::from_utf8(fat.read_file(&entry).ok()?).ok()?;
+            Some((path, text))
+        })
+        .context(
+            "the shared ESP has no limine.conf; Hyper-V's mode B boots Linux only from Limine",
+        )?;
+    let entry = limine::native_entry(&conf, esp.unique_guid).with_context(|| path.clone())?;
+    let files = shared::boot_files(&entry)
+        .into_iter()
+        .map(|p| {
+            let found = fat
+                .find(p)
+                .with_context(|| format!("{p} on the shared ESP"))?;
+            Ok(fat.read_file(&found)?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((entry, files))
 }
 
 pub(super) fn remove(id: &str) -> Result<()> {
@@ -366,12 +466,22 @@ fn open_window(id: &str) {
     }
 }
 
+fn to_vhdx(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw.len() + (4 << 20));
+    let seed = fingerprint(&[raw]);
+    vhdx::write_fixed(&mut io::Cursor::new(raw), &mut out, seed.as_bytes())?;
+    Ok(out)
+}
+
 pub(super) fn run(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
     if o.full_screen {
         println!(
             "--full-screen is for VMware; Hyper-V's window goes full screen with \
              Ctrl+Alt+Break."
         );
+    }
+    if e.shared {
+        return run_shared(id, e, o);
     }
     repair(id, e)?;
     check()?;
@@ -388,22 +498,14 @@ pub(super) fn run(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome>
     if raw.is_none() {
         println!("The VM boots the disk's own fallback loader (\\EFI\\BOOT\\BOOTX64.EFI).");
     }
-    let boot = raw
-        .as_deref()
-        .map(|raw| -> Result<Vec<u8>> {
-            let mut out = Vec::with_capacity(raw.len() + (4 << 20));
-            let seed = fingerprint(&[raw]);
-            vhdx::write_fixed(&mut io::Cursor::new(raw), &mut out, seed.as_bytes())?;
-            Ok(out)
-        })
-        .transpose()?;
+    let boot = raw.as_deref().map(to_vhdx).transpose()?;
     let folder = dir(id);
     let env = hyperv::script_env(
         &settings(id, e)?,
-        &hyperv::Disk {
+        Some(&hyperv::Disk {
             number: disk.number,
             bytes: disk.geometry.bytes,
-        },
+        }),
         folder
             .to_str()
             .context("the VM folder's path is not Unicode")?,
@@ -482,5 +584,140 @@ pub(super) fn run(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome>
              wada start shows the new layout and asks again"
         )));
     }
+    Ok(Outcome::Clean)
+}
+
+/// Mode B: Wada serves the approved partitions to the VM over a Hyper-V
+/// socket for as long as it runs, from the same plan as VMware's.
+fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
+    check()?;
+    let port = shared::port(id).context("this enrollment's id cannot be a vsock port")?;
+    let identity = e.identity();
+    let (disk, locks) = win::check_disk(&identity, &e.partitions)?;
+    let plan = shared_plan(&disk, &e.partitions)?;
+    super::describe(&disk, &e.partitions, &plan, &locks, "Wada");
+    let (entry, files) = native_kernel(&disk, &e.partitions)?;
+    let cmdline = shared::cmdline(&entry, &files, port)?;
+    println!(
+        "Boot: the PC's default Limine entry \"{}\", with the command line: {cmdline}",
+        entry.name
+    );
+    let raw = shared::boot_disk(&entry, &files, &cmdline)?;
+    drop(files);
+    let boot = to_vhdx(&raw)?;
+    drop(raw);
+    let folder = dir(id);
+    let env = hyperv::script_env(
+        &settings(id, e)?,
+        None,
+        folder
+            .to_str()
+            .context("the VM folder's path is not Unicode")?,
+        true,
+    )?;
+    println!(
+        "Memory: {} MiB, CPUs: {}, network: {}, GPU: {}",
+        e.memory_mib,
+        e.cpus,
+        network_text(&e.network),
+        if e.gpu {
+            "a partition of this PC's GPU"
+        } else {
+            "none"
+        }
+    );
+    // A kernel update changes the boot disk, not what the VM may reach: the
+    // fingerprint covers the disk's plan and the boot entry, not the files.
+    let fingerprint = fingerprint(&[
+        format!("{identity:?}").as_bytes(),
+        plan.head(),
+        plan.tail(),
+        format!("{:?}", plan.rows()).as_bytes(),
+        format!("{env:?}").as_bytes(),
+        format!("{entry:?}").as_bytes(),
+        cmdline.as_bytes(),
+    ]);
+    let confirmed = enrolled_dir().join(format!("{id}.confirmed"));
+    let same = confirm_plan(
+        &confirmed,
+        &fingerprint,
+        o.quick,
+        "Start Linux in Hyper-V? [y/N]",
+    )?;
+
+    ignore_ctrl_c();
+    protect(&folder)?;
+    if e.gpu {
+        script_live(Action::Transfer, &env).context("writing the GPU transfer disk")?;
+    }
+    write_checked(&folder.join(BOOT_VHDX), &boot)?;
+    drop(boot);
+    // Held until the VM is off: Windows cannot mount Linux's volumes, and
+    // Wada's writes reach them.
+    let admission = win::admit_disk(&identity, &e.partitions)?;
+    ensure!(
+        admission.disk == disk,
+        "the disk changed after the plan was shown; nothing was started"
+    );
+    let (head, tail) = win::read_metadata(&disk)?;
+    ensure!(
+        head == plan.head() && tail == plan.tail(),
+        "the disk's partition table changed after the plan was shown; nothing was started"
+    );
+    if !same {
+        fs::write(&confirmed, &fingerprint)?;
+    }
+    let mut export = shared::export(&plan)?;
+    let mut guest_disk = win::open_guest_disk(&disk)?;
+    let out = script(Action::Configure, &env).context("setting up the Hyper-V VM")?;
+    let vm: Guid = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("id="))
+        .and_then(|g| g.parse().ok())
+        .with_context(|| format!("Hyper-V gave no VM id: {}", out.trim()))?;
+    if testing() {
+        println!("(test) not serving the disk: no Hyper-V sockets here");
+    } else {
+        let listener = hvsock::Listener::bind(vm, shared::service_id(port))
+            .context("listening for the VM on a Hyper-V socket")?;
+        // A reboot inside Linux connects again: serve one connection after
+        // another until the process ends.
+        thread::spawn(move || {
+            loop {
+                match listener.accept() {
+                    Ok(mut stream) => {
+                        if let Err(err) = export.serve(&mut stream, &mut guest_disk) {
+                            eprintln!("note: Linux's disk connection ended: {err}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("warning: Wada stopped taking disk connections: {err}");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+    script_live(Action::Boot, &env).context("Hyper-V did not start Linux")?;
+    open_window(id);
+    println!(
+        "Linux is running in Hyper-V, and Wada serves its disk. Keep this window open: if it \
+         closes, Linux loses its disk. Shut Linux down from inside to end the session."
+    );
+    if o.quick {
+        minimize_console();
+    }
+    // Linux needs Wada until the VM is off, so never give up waiting.
+    while let Err(err) = script_live(Action::Wait, &hyperv::vm_env(id)) {
+        eprintln!("warning: cannot ask Hyper-V whether the VM runs ({err:#}); asking again");
+        thread::sleep(Duration::from_secs(10));
+    }
+    ensure!(
+        win::unchanged(&disk)?,
+        "the disk's partition table changed during the session; check it before you boot \
+         either system"
+    );
+    drop(admission);
+    println!("The VM has stopped. Windows may mount the Linux partitions' volumes again.");
     Ok(Outcome::Clean)
 }

@@ -755,7 +755,136 @@ pub fn set_disk_offline(number: u32, offline: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// The disk as a Hyper-V guest's NBD export reads and writes it:
+/// only at whole sectors, and only where the export allows. Opened for
+/// writing, unlike every other disk handle here; the approved partitions'
+/// volumes must stay locked and dismounted while it is used.
+pub struct GuestDisk {
+    file: File,
+    sector: u64,
+}
+
+pub fn open_guest_disk(disk: &FoundDisk) -> io::Result<GuestDisk> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!(r"\\.\PhysicalDrive{}", disk.number))?;
+    Ok(GuestDisk {
+        file,
+        sector: disk.geometry.logical,
+    })
+}
+
+impl GuestDisk {
+    fn check(&self, offset: u64, len: usize) -> io::Result<()> {
+        if !offset.is_multiple_of(self.sector) || !(len as u64).is_multiple_of(self.sector) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the guest asked for part of a sector",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl crate::nbd::Backing for GuestDisk {
+    fn read_at(&mut self, offset: u64, mut data: &mut [u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        self.check(offset, data.len())?;
+        let mut at = offset;
+        while !data.is_empty() {
+            let n = self.file.seek_read(data, at)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            at += n as u64;
+            data = &mut data[n..];
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, mut data: &[u8]) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        self.check(offset, data.len())?;
+        let mut at = offset;
+        while !data.is_empty() {
+            let n = self.file.seek_write(data, at)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            at += n as u64;
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.sync_all()
+    }
+}
+
+/// A read-only window onto one partition of a disk.
+struct Window<R> {
+    inner: R,
+    base: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<R: io::Read + io::Seek> io::Read for Window<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.len.saturating_sub(self.pos);
+        let n = (buf.len() as u64).min(left) as usize;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.inner.seek(io::SeekFrom::Start(self.base + self.pos))?;
+        let n = self.inner.read(&mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R> io::Seek for Window<R> {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            io::SeekFrom::Start(n) => Some(n),
+            io::SeekFrom::End(n) => self.len.checked_add_signed(n),
+            io::SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        };
+        self.pos = pos.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
+    }
+}
+
+/// The FAT32 volume of partition `slot` of the disk, read-only, such as
+/// the shared ESP the native kernel lives on.
+pub fn open_fat(
+    disk: &FoundDisk,
+    slot: u32,
+) -> io::Result<crate::fat::Fat32<impl io::Read + io::Seek>> {
+    let p = disk
+        .table
+        .partitions
+        .iter()
+        .find(|p| p.number == slot)
+        .ok_or_else(|| io::Error::other("no such partition"))?;
+    let sector = disk.table.sector_size;
+    let file = open_device(&format!(r"\\.\PhysicalDrive{}", disk.number), Access::Read)?;
+    let reader = SectorReader::new(file, Some(disk.geometry.logical), Some(disk.geometry.bytes));
+    let len = (p.last_lba - p.first_lba + 1) * sector;
+    let window = Window {
+        inner: reader,
+        base: p.first_lba * sector,
+        len,
+        pos: 0,
+    };
+    crate::fat::Fat32::open(window, len).map_err(io::Error::other)
+}
+
 pub mod firmware;
+pub mod hvsock;
 
 #[cfg(test)]
 mod shared_disk_tests;
