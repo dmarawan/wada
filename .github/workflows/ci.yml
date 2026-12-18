@@ -532,6 +532,36 @@ jobs:
           done
           exit "$failed"
 
+  arch-wada-guest:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Arch build tools, Rust and a kernel
+        run: |
+          pacman -Syu --noconfirm --needed base-devel rust rust-musl mkinitcpio linux busybox kmod
+      - uses: actions/checkout@v4
+      - name: Build and install the package as an unprivileged user
+        run: |
+          useradd -m builder
+          cp -r . /home/builder/wada
+          chown -R builder:builder /home/builder/wada
+          cd /home/builder/wada/packaging/arch/wada-guest
+          runuser -u builder -- makepkg --noconfirm
+          pacman -U --noconfirm wada-guest-*.pkg.tar.zst
+      - name: Check that an initramfs with the hook carries the guest
+        run: |
+          set -euo pipefail
+          kernel=$(pacman -Qlq linux | awk -F/ '/\/pkgbase$/ {print $5}')
+          printf 'HOOKS=(base udev block wada-nbd filesystems)\nCOMPRESSION=cat\n' >/tmp/wada.conf
+          mkinitcpio -k "$kernel" -c /tmp/wada.conf -g /tmp/initramfs.img
+          files=$(lsinitcpio /tmp/initramfs.img)
+          for want in hooks/wada-nbd usr/bin/wada-guest nbd.ko hv_sock.ko vsock.ko; do
+            grep -q "$want" <<<"$files" || { echo "missing $want"; exit 1; }
+          done
+
   guest-vsock:
     runs-on: ubuntu-latest
     timeout-minutes: 15

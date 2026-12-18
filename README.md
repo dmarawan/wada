@@ -46,6 +46,7 @@ scripts/make-test-image.sh /tmp/dual.img
 |---|---|---|
 | Linux host → Windows guest | Yes | QEMU/KVM, tested on disk images in CI |
 | Windows host → Linux guest | Yes | VMware Workstation, working on a real dual boot |
+| Windows host → Linux guest | Yes | Hyper-V with a share of the GPU: written and tested in CI, not yet run on real hardware |
 
 ## Contributing
 

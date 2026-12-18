@@ -526,3 +526,62 @@ fn dracut_and_initramfs_tools_end_to_end() {
     let journal = journal::load(fake.root()).unwrap().unwrap();
     assert_eq!(journal.generator, None);
 }
+
+#[test]
+fn hyperv_files_apply_and_undo_with_a_shared_new_directory() {
+    let fake = Fake::arch();
+    fake.write(
+        "/etc/mkinitcpio.conf.d/omarchy_hooks.conf",
+        "HOOKS=(base udev keyboard autodetect block encrypt filesystems fsck)\n",
+    );
+    let mut loadable = initramfs::MODULES.to_vec();
+    loadable.extend(hyperv::MODULES);
+    fake.kernel("/usr/lib/modules", "6.12.1-arch1-1", &[], &loadable);
+    fake.dir("/etc/udev");
+    // Hyprland: graphics and Hyper-V both write into the missing profile.d.
+    fake.write("/usr/bin/Hyprland", "");
+    let before = fake.snapshot();
+    let plan = inspect(fake.root(), &[]).unwrap();
+    let created = plan
+        .changes
+        .iter()
+        .filter_map(|c| match c {
+            Change::File {
+                path, created_dir, ..
+            } if path.starts_with("/etc/profile.d/") => Some(*created_dir),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(created, [true, false]);
+
+    let mut system = Recorder::default();
+    let out = run(&fake, &plain(false, false), 0, &mut system).unwrap();
+    assert!(
+        out.contains("Create /etc/mkinitcpio.conf.d/wada-hyperv.conf:\n      MODULES+=(hv_vmbus?"),
+        "{out}"
+    );
+    assert!(
+        out.contains("Create /etc/profile.d/wada-hyperv.sh:\n      if [ "),
+        "{out}"
+    );
+    run(&fake, &plain(true, false), 0, &mut system).unwrap();
+    assert_eq!(
+        system.commands,
+        ["systemctl daemon-reload", "mkinitcpio -P"]
+    );
+    assert_eq!(fake.read(hyperv::MOUNT), hyperv::MOUNT_CONTENTS);
+    assert_eq!(fake.read(hyperv::UDEV_RULE), hyperv::UDEV_CONTENTS);
+    assert_eq!(fake.read(hyperv::PROFILE), hyperv::PROFILE_CONTENTS);
+    assert!(
+        fake.read(hyperv::MKINITCPIO_DROPIN)
+            .contains("MODULES+=(hv_vmbus?")
+    );
+
+    system.commands.clear();
+    run(&fake, &plain(false, true), 0, &mut system).unwrap();
+    assert_eq!(
+        system.commands,
+        ["systemctl daemon-reload", "mkinitcpio -P"]
+    );
+    assert_eq!(fake.snapshot(), before);
+}

@@ -86,12 +86,12 @@ fn present(root: &Path, path: &str) -> Result<bool> {
     Ok(fs::symlink_metadata(at(root, path)?).is_ok())
 }
 
-fn read_text(root: &Path, path: &str) -> Result<Option<String>> {
+pub fn read_text(root: &Path, path: &str) -> Result<Option<String>> {
     Ok(files::read_optional(&at(root, path)?)?.map(|b| String::from_utf8_lossy(&b).into_owned()))
 }
 
 // Sorted file names in a directory, empty when it is missing.
-fn list(root: &Path, dir: &str) -> Result<Vec<String>> {
+pub fn list(root: &Path, dir: &str) -> Result<Vec<String>> {
     let mut names = vec![];
     if let Ok(entries) = fs::read_dir(at(root, dir)?) {
         for entry in entries {
@@ -148,6 +148,11 @@ pub struct Kernel {
 /// `/usr/lib/modules` (Arch, merged /usr) or `/lib/modules`. Leftover
 /// directories of removed kernels have no `modules.dep`.
 pub fn kernels(root: &Path) -> Result<Vec<Kernel>> {
+    kernels_with(root, &MODULES)
+}
+
+/// [`kernels`], looking for `modules` instead of the virtio drivers.
+pub fn kernels_with(root: &Path, modules: &[&'static str]) -> Result<Vec<Kernel>> {
     let mut kernels: Vec<Kernel> = vec![];
     for base in ["/usr/lib/modules", "/lib/modules"] {
         for release in list(root, base)? {
@@ -166,8 +171,12 @@ pub fn kernels(root: &Path) -> Result<Vec<Kernel>> {
                 })
             };
             kernels.push(Kernel {
-                builtin: MODULES.into_iter().filter(|m| has(&builtin, m)).collect(),
-                loadable: MODULES.into_iter().filter(|m| has(&dep, m)).collect(),
+                builtin: modules
+                    .iter()
+                    .copied()
+                    .filter(|m| has(&builtin, m))
+                    .collect(),
+                loadable: modules.iter().copied().filter(|m| has(&dep, m)).collect(),
                 release,
             });
         }
@@ -207,7 +216,7 @@ pub fn dracut_contents(modules: &[&str]) -> String {
 
 // mkinitcpio reads /etc/mkinitcpio.conf.d only without -c, so a preset that
 // names its own config file (ALL_config, <preset>_config) would skip it.
-fn check_mkinitcpio(root: &Path) -> Result<()> {
+pub fn check_mkinitcpio(root: &Path) -> Result<()> {
     let script = [
         "/usr/bin/mkinitcpio",
         "/bin/mkinitcpio",

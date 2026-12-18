@@ -2,8 +2,10 @@
 
 `wada prepare` expects the release build of `wada-guest` for
 `x86_64-unknown-linux-musl` at `/usr/bin/wada-guest`. The two hook files
-correspond to `/etc/initcpio/install/wada-nbd` and
-`/etc/initcpio/hooks/wada-nbd`. This is a BusyBox mkinitcpio runtime hook.
+go to `/usr/lib/initcpio/install/wada-nbd` and
+`/usr/lib/initcpio/hooks/wada-nbd` (or the same under `/etc/initcpio`).
+On Arch, [packaging/arch/wada-guest](../../arch/wada-guest) installs all
+three. This is a BusyBox mkinitcpio runtime hook.
 Place it after `udev` and before consumers such as `encrypt`, `lvm2` or
 filesystem discovery. A systemd-based initramfs needs separate integration.
 
