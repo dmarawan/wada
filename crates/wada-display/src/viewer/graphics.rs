@@ -115,6 +115,10 @@ impl Graphics {
         })
     }
 
+    pub(super) fn has_image(&self) -> bool {
+        self.source.is_some()
+    }
+
     pub(super) fn invalidate(&mut self) {
         self.source = None;
     }

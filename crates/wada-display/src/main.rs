@@ -1,4 +1,4 @@
-//! Standalone transport probe. No enrollment, disk access or input.
+//! Standalone display probe. No enrollment, disk access or Hyprland.
 use anyhow::Result;
 
 const PHASE: u64 = 120;
@@ -26,6 +26,8 @@ fn report(
 
 #[cfg(target_os = "linux")]
 mod grid;
+#[cfg(any(windows, test))]
+mod keymap;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(windows)]

@@ -8,8 +8,8 @@ use std::ptr;
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Networking::WinSock::{
-    AF_HYPERV, INVALID_SOCKET, SOCK_STREAM, SOCKADDR, SOCKET, WSADATA, WSAGetLastError, WSAStartup,
-    accept, bind, closesocket, listen, recv, send, socket,
+    AF_HYPERV, INVALID_SOCKET, POLLRDNORM, SOCK_STREAM, SOCKADDR, SOCKET, WSADATA, WSAGetLastError,
+    WSAPOLLFD, WSAPoll, WSAStartup, accept, bind, closesocket, listen, recv, send, socket,
 };
 use windows_sys::Win32::System::Hypervisor::{HV_PROTOCOL_RAW, SOCKADDR_HV};
 use windows_sys::core::GUID;
@@ -139,6 +139,23 @@ fn guid_text(g: &GUID) -> String {
 }
 
 pub struct Stream(Socket);
+
+impl Stream {
+    /// Wait up to `timeout_ms` for data or a hangup, so one thread can
+    /// read a stream and still do other work while the peer is quiet.
+    pub fn readable(&self, timeout_ms: i32) -> io::Result<bool> {
+        let mut entry = WSAPOLLFD {
+            fd: self.0.0,
+            events: POLLRDNORM,
+            revents: 0,
+        };
+        // SAFETY: one valid, writable poll entry for an open socket.
+        match unsafe { WSAPoll(&mut entry, 1, timeout_ms) } {
+            n if n < 0 => Err(last_error()),
+            n => Ok(n > 0),
+        }
+    }
+}
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

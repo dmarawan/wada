@@ -275,6 +275,11 @@ fn rejects_wrong_control_lengths_before_body_and_fragmented_reads_work() {
         (6, 12),
         (7, 1),
         (8, 8),
+        (9, 1),
+        (10, 3),
+        (11, 8),
+        (12, 3),
+        (13, 5),
         (14, 0),
     ] {
         for length in [expected + 1, 257, u32::MAX] {
@@ -329,4 +334,249 @@ fn accepts_exactly_sixty_four_adjacent_rectangles_and_rejects_a_sixty_fifth() {
         assert!(g.send(&mut vec![], &strips(n)).is_err());
     }
     exchange(&mut g, &mut v, strips(64));
+}
+
+#[test]
+fn a_resize_sent_while_idle_can_cross_one_frame() {
+    let (mut v, mut g) = pair();
+    exchange(&mut g, &mut v, full(1));
+    exchange(&mut v, &mut g, Message::Ack(1));
+    let mode = Mode { width: 640, ..M };
+    // Both ends write before either reads.
+    let resize = encode(&mut v, &Message::Resize(mode));
+    let frame = encode(&mut g, &delta());
+    assert_eq!(v.receive(&mut frame.as_slice()).unwrap(), delta());
+    assert!(v.send(&mut vec![], &Message::Resize(M)).is_err());
+    let ack = encode(&mut v, &Message::Ack(2));
+    g.receive(&mut resize.as_slice()).unwrap();
+    assert_eq!(g.credit(), None);
+    assert!(g.send(&mut vec![], &Message::Configured(mode)).is_err());
+    g.receive(&mut ack.as_slice()).unwrap();
+    assert_eq!(g.credit(), None);
+    exchange(&mut g, &mut v, Message::Configured(mode));
+    assert_eq!(g.credit(), Some((1, 0)));
+    // Only one frame can cross, and none once the viewer has a frame.
+    let (mut v, mut g) = pair();
+    exchange(&mut g, &mut v, full(1));
+    exchange(&mut v, &mut g, Message::Ack(1));
+    let mut early = g.clone();
+    let second = encode(&mut early, &delta());
+    exchange(&mut v, &mut g, Message::Resize(mode));
+    v.receive(&mut second.as_slice()).unwrap();
+    encode(&mut v, &Message::Ack(2));
+    let mut third = second.clone();
+    third[16..24].copy_from_slice(&3u64.to_le_bytes());
+    third[24..32].copy_from_slice(&2u64.to_le_bytes());
+    reject(&v, &third);
+    let (mut v, mut g) = pair();
+    exchange(&mut g, &mut v, full(1));
+    exchange(&mut v, &mut g, Message::Resize(mode));
+    exchange(&mut v, &mut g, Message::Ack(1));
+    reject(&v, &encode(&mut g.clone().tap_credit(), &full(2)));
+}
+
+impl Session {
+    // Let a test write a frame the guest's own state would refuse.
+    fn tap_credit(mut self) -> Self {
+        self.requested = None;
+        self
+    }
+}
+
+#[test]
+fn hiding_waits_for_a_frame_so_it_never_crosses_one() {
+    let (mut v, mut g) = pair();
+    assert!(v.send(&mut vec![], &Message::Visibility(false)).is_err());
+    exchange(&mut g, &mut v, full(1));
+    exchange(&mut v, &mut g, Message::Visibility(false));
+    assert!(v.send(&mut vec![], &Message::Visibility(true)).is_err());
+    exchange(&mut v, &mut g, Message::Refresh(1));
+    exchange(&mut v, &mut g, Message::Visibility(true));
+    assert_eq!(g.credit(), Some((2, 0)));
+}
+
+fn shown() -> (Session, Session) {
+    let (mut v, mut g) = pair();
+    exchange(&mut g, &mut v, full(1));
+    exchange(&mut v, &mut g, Message::Ack(1));
+    (v, g)
+}
+
+fn both_reject(v: &Session, msg: &Message) {
+    assert!(!v.allows(msg), "{msg:?}");
+    assert!(v.clone().send(&mut vec![], msg).is_err(), "{msg:?}");
+}
+
+#[test]
+fn input_needs_focus_on_a_shown_output() {
+    let key = |code, pressed| Message::Key { code, pressed };
+    let (mut v, mut g) = pair();
+    both_reject(&v, &Message::Focus(true));
+    exchange(&mut g, &mut v, full(1));
+    both_reject(&v, &Message::Focus(true));
+    exchange(&mut v, &mut g, Message::Ack(1));
+    both_reject(&v, &key(30, true));
+    both_reject(&v, &Message::Focus(false));
+    exchange(&mut v, &mut g, Message::Focus(true));
+    both_reject(&v, &Message::Focus(true));
+    for msg in [
+        key(30, true),
+        key(125, true),
+        Message::Pointer { x: 319, y: 199 },
+        Message::Button {
+            code: 0x110,
+            pressed: true,
+        },
+        Message::Wheel {
+            horizontal: false,
+            value: -120,
+        },
+        Message::Wheel {
+            horizontal: true,
+            value: MAX_WHEEL,
+        },
+        key(30, false),
+    ] {
+        assert!(v.allows(&msg));
+        exchange(&mut v, &mut g, msg);
+    }
+    assert_eq!(g.held(), [125, 0x110]);
+    assert_eq!(v.held(), g.held());
+    for msg in [
+        key(125, true),
+        key(30, false),
+        key(0, true),
+        key(0x100, true),
+        Message::Button {
+            code: 0x110,
+            pressed: true,
+        },
+        Message::Button {
+            code: 0x118,
+            pressed: true,
+        },
+        Message::Button {
+            code: 0x111,
+            pressed: false,
+        },
+        Message::Pointer { x: 320, y: 0 },
+        Message::Pointer { x: 0, y: 200 },
+        Message::Wheel {
+            horizontal: false,
+            value: 0,
+        },
+        Message::Wheel {
+            horizontal: false,
+            value: -MAX_WHEEL - 1,
+        },
+        Message::Wheel {
+            horizontal: false,
+            value: i32::MIN,
+        },
+    ] {
+        both_reject(&v, &msg);
+    }
+    exchange(&mut v, &mut g, Message::Focus(false));
+    assert!(g.held().is_empty() && !g.focused());
+    both_reject(&v, &key(125, false));
+}
+
+#[test]
+fn resize_hide_and_close_release_everything() {
+    let press = Message::Key {
+        code: 42,
+        pressed: true,
+    };
+    let mode = Mode { width: 640, ..M };
+    let (mut v, mut g) = shown();
+    exchange(&mut v, &mut g, Message::Focus(true));
+    exchange(&mut v, &mut g, press.clone());
+    exchange(&mut v, &mut g, Message::Resize(mode));
+    assert!(g.held().is_empty() && !g.focused() && !v.focused());
+    both_reject(&v, &Message::Focus(true));
+    exchange(&mut g, &mut v, Message::Configured(mode));
+    // The old picture is still up until the first frame of this size.
+    both_reject(&v, &Message::Focus(true));
+    exchange(
+        &mut g,
+        &mut v,
+        Message::Frame(Frame {
+            sequence: 1,
+            base: 0,
+            rects: vec![mode.screen()],
+            pixels: vec![255; 640 * 200 * 4],
+        }),
+    );
+    exchange(&mut v, &mut g, Message::Ack(1));
+    exchange(&mut v, &mut g, Message::Focus(true));
+    exchange(&mut v, &mut g, Message::Pointer { x: 639, y: 0 });
+    exchange(&mut v, &mut g, press.clone());
+    exchange(
+        &mut g,
+        &mut v,
+        Message::Frame(Frame {
+            sequence: 2,
+            base: 1,
+            rects: vec![Rect {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            }],
+            pixels: vec![255; 4],
+        }),
+    );
+    exchange(&mut v, &mut g, Message::Visibility(false));
+    assert!(g.held().is_empty() && !g.focused());
+    both_reject(&v, &Message::Focus(true));
+    exchange(&mut v, &mut g, Message::Refresh(2));
+    exchange(&mut v, &mut g, Message::Visibility(true));
+    exchange(&mut v, &mut g, Message::Focus(true));
+    exchange(&mut v, &mut g, press);
+    exchange(&mut g, &mut v, Message::Close);
+    assert!(v.held().is_empty() && !v.focused());
+}
+
+#[test]
+fn input_wire_format_and_bad_flags() {
+    let (mut v, g) = shown();
+    let focus = encode(&mut v, &Message::Focus(true));
+    assert_eq!(&focus[2..8], &[9, 0, 1, 0, 0, 0]);
+    assert_eq!(focus[16], 1);
+    let mut bad = focus.clone();
+    bad[16] = 2;
+    reject(&g, &bad);
+    let mut g = g;
+    g.receive(&mut focus.as_slice()).unwrap();
+    let key = encode(
+        &mut v,
+        &Message::Key {
+            code: 0x1c,
+            pressed: true,
+        },
+    );
+    assert_eq!(&key[16..], &[0x1c, 0, 1]);
+    let mut bad = key.clone();
+    bad[18] = 7;
+    reject(&g, &bad);
+    let wheel = encode(
+        &mut v,
+        &Message::Wheel {
+            horizontal: true,
+            value: -240,
+        },
+    );
+    assert_eq!(&wheel[16..], &[1, 0x10, 0xff, 0xff, 0xff]);
+    let pointer = encode(&mut v, &Message::Pointer { x: 2, y: 3 });
+    assert_eq!(&pointer[16..], &[2, 0, 0, 0, 3, 0, 0, 0]);
+    for bytes in [key, wheel, pointer] {
+        g.receive(&mut bytes.as_slice()).unwrap();
+    }
+    // The guest never sends input.
+    let (mut v2, mut g2) = shown();
+    exchange(&mut v2, &mut g2, Message::Focus(true));
+    assert!(
+        g2.send(&mut vec![], &Message::Pointer { x: 0, y: 0 })
+            .is_err()
+    );
 }

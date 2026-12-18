@@ -211,8 +211,11 @@ the display connection on malformed input or a truncated message.
   a full frame at the next sequence and base 0. Never patch a stale image.
   If the viewer loses its texture while idle, reconnect for a new base.
 - Drain and acknowledge a valid in-flight frame normally before changing
-  size. Allow one resize transaction at a time. Suppress input from the
-  request until the new full image arrives. If hidden, send Visibility
+  size. A Resize sent while the guest holds credit can cross exactly one
+  frame. The viewer accepts and acknowledges it. Allow one resize
+  transaction at a time. Suppress input from the request until the new
+  full image arrives. Hide only while a frame is outstanding, so hiding
+  never crosses a frame. If hidden, send Visibility
   first, discard any outstanding image with Refresh and defer capture
   until visible. Always resume with a full image. A five-second stall on
   a partial message or outstanding frame ends the connection. Idle

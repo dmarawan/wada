@@ -1,8 +1,9 @@
 # Wada display transport probe
 
 This standalone program exercises the [display design](../../docs/design/wada-display.md)
-with a synthetic grid and a moving white square. It has no input,
-Hyprland, disk, VM management or enrollment commands. The two ends use
+with a synthetic grid and a moving white square. The sender prints the
+keyboard and mouse input it receives. It has no Hyprland, disk, VM
+management or enrollment commands. The two ends use
 the same [protocol state machine](../wada-core/src/display.rs).
 
 ## Local checks
@@ -79,9 +80,16 @@ sender in the guest's temporary filesystem.
    ./wada-display send
    ```
 
+   With `send pauses` the square stops for one second in every five, so
+   you can check that resizing and input still work while the guest
+   sends nothing.
+
 4. Keep the window visible and unchanged until both measurements print.
    Check that the square leaves no trail. Resize the window and check
    the bars during live sizing. Minimize and restore to force Refresh.
+   Click into the window and type: the sender prints each key once per
+   press and release, with Linux key codes. Hold a key and switch away
+   with Alt+Tab: the sender prints the key as released.
    Close the viewer, then repeat with `1080` and a fresh sender.
    Closing the window tears down the stream and can report EOF on the
    sender. Record the actual mode, fps and MB/s for each phase.
@@ -119,10 +127,21 @@ Payload layouts below use unsigned integers.
 | 3 Frame | Sequence and base as u64s, u32 count, then left/top/width/height as four u32s per rectangle, then packed opaque BGRX pixels. |
 | 4 Ack, 8 Refresh | Outstanding sequence as u64. |
 | 7 Visibility | One byte, 0 or 1. |
-| 9–13 | Reserved for input and rejected by this probe. |
+| 9 Focus | One byte, 0 or 1. Only after the viewer has shown a frame of the current size. |
+| 10 Key, 12 Button | Linux evdev code as u16, then one byte: 1 pressed, 0 released. Keys 1–255, buttons 0x110–0x117. |
+| 11 Pointer | Absolute x and y as u32s, inside the current output. |
+| 13 Wheel | One byte, 1 for horizontal, then an i32 in 1/120 notch units, positive up or right. Nonzero, at most 100 notches. |
 | 14 Close | Empty. EOF also ends the stream. |
 
-The viewer sends Resize before returning frame credit. The sender drains
-that receipt before confirming a new generation. On minimize the viewer
-sends Visibility(false) followed by Refresh for the outstanding frame.
+The viewer can send Resize at any time, including while the guest is
+idle. If the guest holds credit it may have sent one frame before it
+read the Resize. The viewer accepts that one frame and acknowledges it.
+The guest confirms with Configured once no frame is outstanding. On
+minimize the viewer waits for the next frame, then sends Visibility(false)
+followed by Refresh for it. Hiding therefore never crosses a frame.
 Capture resumes with a full frame after Visibility(true).
+
+Input passes only while focused. A press must find the key up and a
+release must find it down, so the viewer drops Windows auto-repeat and
+releases for keys that were already released. Focus loss, Resize,
+hiding and Close release every key and button on both ends.
