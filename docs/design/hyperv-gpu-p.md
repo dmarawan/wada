@@ -32,6 +32,24 @@ time percentiles, CPU use, bytes transferred and input latency while idle,
 scrolling and playing full-screen video. Keep third-party numbers out of
 this table.
 
+### Kernel and package checks
+
+[Arch CI](https://github.com/dmarawan/wada/actions/runs/50386091465/job/155451440242)
+built dxgkrnl and verified the module name and kernel release with
+`modinfo` on all three kernels. It did not load the module.
+
+| Kernel | Release tested | DKMS and vermagic |
+|---|---|---|
+| linux-omarchy | 7.3.8-4-omarchy | Passed |
+| linux | 7.3.9-arch1-1 | Passed |
+| linux-lts | 6.18.68-2-lts | Passed |
+
+The stock Arch build previously failed in `dxgmodule.c` because the
+headers lacked Microsoft's two GPU-P VMBus IDs. The existing
+[compatibility patch](../../packaging/arch/dxgkrnl-dkms/vmbus-ids.patch)
+covers that issue on 7.3 and LTS. No additional 7.3 change was needed
+with the pinned WSL driver. Install the matching headers for each kernel.
+
 ## Bring up the guest in layers
 
 1. **Driver.** Use the [Arch DKMS package](../../packaging/arch/dxgkrnl-dkms/README.md)
@@ -57,8 +75,9 @@ this table.
    on Linux. In particular check `libcuda.so.1`, `libnvidia-ml.so.1` and
    `libnvidia-encode.so.1`. Refuse ambiguous versions. Keep the directory
    process-local and never run a global `ldconfig` on this dual-boot OS.
-4. **Mesa.** Check the files the running distribution ships. Arch's package
-   selection changes. Use `pacman -F d3d12_dri.so d3d12_drv_video.so` with
+4. **Mesa.** Arch's `extra/mesa` 1:26.3.2-1 listed both drivers under
+   `/usr/lib/dri` in the same CI run. Check the installed version with
+   `pacman -Ql mesa`. To check the repositories use `pacman -F d3d12_dri.so d3d12_drv_video.so` with
    an up-to-date file database. Check the GL driver and VA driver separately.
    If missing, build a matching Mesa stack in an isolated prefix with
    DirectX-Headers, the d3d12 Gallium driver, EGL, the VA frontend,
@@ -147,7 +166,7 @@ or be skipped by a session manager.
 - Make these changes opt-in, preview them, journal every created file and
   permission change, and undo only unchanged Wada-managed state. No copying
   host DLLs onto the native root and no permanent changes to the user's
-  Hyprland configuration. These are proposals, not new prepare behavior.
+  Hyprland configuration. These changes are proposed.
 
 ## Wada display
 
@@ -179,7 +198,7 @@ buildable source. Do not replace Omarchy's compositor packages in place.
    acknowledgements for pacing, visibility, resize and input events.
    Womarchy's [Windows presenter source](https://github.com/sytelus/womarchy/blob/967bfb7b779662370a7a00de8216dda877179eae/windows/omarchy/src/viewer.rs)
    shows the related D3D11 design with a texture and flip-model swapchain
-   per output. This is a reference, not verification of the bundled EXE.
+   per output. The bundled EXE remains unverified.
 
 **License review.** The fork's README says “BSD-3-Clause / MIT” but its
 [tree](https://github.com/Arman4464/hyprland-wsl/tree/b7fa4949eafebd1f68ce9ab98f3b59051c63abcd)
