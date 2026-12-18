@@ -7,10 +7,17 @@ shares with Windows (mode B in
 unchanged: the hook does nothing without `wada.nbd=` on the kernel command
 line.
 
-Each release has the built package attached:
+Pacman requires a signature for remote packages. Wada's Arch package is
+unsigned. Download it and the checksums into an empty directory, then install
+the local file only after the package is listed as `OK`. The checksum detects
+a damaged download. It does not authenticate the publisher.
 
 ```bash
-sudo pacman -U https://github.com/dmarawan/wada/releases/download/v0.1.0/wada-0.1.0-1-x86_64.pkg.tar.zst
+release=https://github.com/dmarawan/wada/releases/download/v0.1.1
+curl -fLO "$release/wada-0.1.1-1-x86_64.pkg.tar.zst" &&
+curl -fLO "$release/SHA256SUMS" &&
+sha256sum --ignore-missing -c SHA256SUMS &&
+sudo pacman -U ./wada-0.1.1-1-x86_64.pkg.tar.zst
 ```
 
 To build it from a checkout instead, which needs Rust's musl target

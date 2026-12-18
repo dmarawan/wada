@@ -222,7 +222,7 @@ fn plans_the_whole_arch_system() {
     assert_eq!(plan.generator, Some(Generator::Mkinitcpio));
     assert!(plan.daemon_reload);
     assert_eq!(
-        plan.commands(),
+        plan.commands(fake.root()),
         [
             &["systemctl", "daemon-reload"][..],
             &["mkinitcpio", "-P"][..]
@@ -525,6 +525,22 @@ fn dracut_and_initramfs_tools_end_to_end() {
     assert_eq!(system.commands, ["systemctl daemon-reload"]);
     let journal = journal::load(fake.root()).unwrap().unwrap();
     assert_eq!(journal.generator, None);
+}
+
+#[test]
+fn limine_rebuilds_the_uki_on_apply_and_undo_without_presets() {
+    let fake = Fake::arch();
+    std::fs::remove_file(fake.root().join("etc/mkinitcpio.d/linux.preset")).unwrap();
+    fake.write("/usr/bin/limine-mkinitcpio", "");
+    let before = fake.snapshot();
+    let mut system = Recorder::default();
+    for request in [plain(false, false), plain(true, false), plain(false, true)] {
+        let out = run(&fake, &request, 0, &mut system).unwrap();
+        assert!(out.contains("Run limine-mkinitcpio"), "{out}");
+        assert!(!out.contains("mkinitcpio -P"), "{out}");
+    }
+    assert_eq!(system.commands, ["limine-mkinitcpio", "limine-mkinitcpio"]);
+    assert_eq!(fake.snapshot(), before);
 }
 
 #[test]

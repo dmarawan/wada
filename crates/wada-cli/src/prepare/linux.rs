@@ -147,13 +147,13 @@ pub struct Plan {
 const DAEMON_RELOAD: &[&str] = &["systemctl", "daemon-reload"];
 
 impl Plan {
-    fn commands(&self) -> Vec<&'static [&'static str]> {
+    fn commands(&self, root: &Path) -> Vec<&'static [&'static str]> {
         let mut commands = vec![];
         if self.daemon_reload {
             commands.push(DAEMON_RELOAD);
         }
         if let Some(generator) = self.generator {
-            commands.push(generator.regenerate());
+            commands.push(generator.regenerate(root));
         }
         commands
     }
@@ -223,7 +223,7 @@ pub fn apply(root: &Path, plan: &Plan, system: &mut impl System) -> Result<()> {
         journal::save(root, &journal)?;
         make(root, change)?;
     }
-    for command in plan.commands() {
+    for command in plan.commands(root) {
         system.run(command)?;
         journal.ran.push(command.join(" "));
         journal::save(root, &journal)?;
@@ -290,7 +290,7 @@ pub fn undo(root: &Path, mut journal: Journal, system: &mut impl System) -> Resu
         system.run(DAEMON_RELOAD)?;
     }
     if let Some(generator) = journal.generator {
-        system.run(generator.regenerate())?;
+        system.run(generator.regenerate(root))?;
     }
     journal::delete(root, journal.created_dir)
 }
@@ -348,7 +348,7 @@ pub fn execute(
                 writeln!(out, "  {line}")?;
             }
         }
-        for command in journal.commands() {
+        for command in journal.commands(root) {
             writeln!(out, "  Run {}", command.join(" "))?;
         }
         if !request.yes && !confirm("UNDO")? {
@@ -388,7 +388,7 @@ pub fn execute(
             writeln!(out, "  {line}")?;
         }
     }
-    for command in plan.commands() {
+    for command in plan.commands(root) {
         writeln!(out, "  Run {}", command.join(" "))?;
     }
     if !request.apply {

@@ -39,8 +39,12 @@ impl Generator {
         }
     }
 
-    pub fn regenerate(self) -> &'static [&'static str] {
+    pub fn regenerate(self, root: &Path) -> &'static [&'static str] {
         match self {
+            // Omarchy signs the UKI through Limine and can have no presets.
+            Self::Mkinitcpio if root.join("usr/bin/limine-mkinitcpio").is_file() => {
+                &["limine-mkinitcpio"]
+            }
             Self::Mkinitcpio => &["mkinitcpio", "-P"],
             Self::Dracut => &["dracut", "--regenerate-all", "--force"],
             Self::InitramfsTools => &["update-initramfs", "-u", "-k", "all"],

@@ -172,12 +172,12 @@ pub fn boot(root: &Path) -> Result<Boot> {
     for target in vfat {
         if kernel_images(&at(root, &target)?, 3) {
             boot.warnings.push(format!(
-                "Your kernels and initramfs images are on the FAT partition (EFI system partition) at {target}. The VM sees a private copy of the ESP with a new UUID, not this partition, so Wada leaves this mount alone: the VM stops in emergency mode rather than running with an empty {target}, where a kernel update would land in the wrong place and break the native boot. Booting this Linux in Wada's VM is not supported yet. Never update the kernel while it runs as a VM."
+                "Your kernels and initramfs images are on the FAT partition (EFI system partition) at {target}. Windows-host backends share the real ESP. Wada leaves this mount required so a kernel update cannot land in an empty {target}. The private ESP used on Linux hosts has a different UUID and cannot support this layout."
             ));
             boot.kernel_mounts.push(target);
         } else {
             boot.warnings.push(format!(
-                "The EFI system partition is mounted at {target}. The VM sees a private copy with a new UUID, so this mount fails there and the boot stops in emergency mode. Your kernels are elsewhere, so you may add --guard {target}; then do not install boot loader updates while running as a VM."
+                "The EFI system partition is mounted at {target}. Windows-host backends share the real ESP. Only with a private ESP on a Linux host does the UUID change. In that case you may add --guard {target} because your kernels are elsewhere. Avoid boot loader updates in that VM."
             ));
         }
     }
@@ -455,6 +455,7 @@ mod tests {
         fake.write("/boot/vmlinuz-linux", "");
         let found = boot(fake.root()).unwrap();
         assert_eq!(found.kernel_mounts, ["/boot"]);
+        assert!(found.warnings[0].contains("Windows-host backends share the real ESP"));
         assert!(found.warnings[0].contains("kernels and initramfs images are on the FAT"));
 
         let fake = Fake::new();
