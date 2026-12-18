@@ -109,8 +109,11 @@ function Set-WadaVm {
         $physical = Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 1 -DiskNumber $disk.Number -Passthru
     } else {
         # Mode B: Wada serves the disk over a Hyper-V socket, which a Linux
-        # guest reaches only once its service is registered.
-        $key = Join-Path $ServiceKeys "{$($env:WADA_HV_SERVICE)}"
+        # guest reaches only once its service is registered. Hyper-V reads
+        # the key's name without braces; a braced one leaves the guest's
+        # connection to time out.
+        Remove-Item -Path (Join-Path $ServiceKeys "{$($env:WADA_HV_SERVICE)}") -ErrorAction SilentlyContinue
+        $key = Join-Path $ServiceKeys $env:WADA_HV_SERVICE
         New-Item -Path $key -Force | Out-Null
         Set-ItemProperty -Path $key -Name ElementName -Value "Wada disk for $($env:WADA_HV_NAME)"
     }
@@ -297,7 +300,9 @@ switch ($env:WADA_HV_ACTION) {
             if ("$($vm.State)" -ne 'Off') { throw "The VM is $($vm.State); shut Linux down first." }
             Remove-VM -VM $vm -Force
         }
-        Remove-Item -Path (Join-Path $ServiceKeys "{$($env:WADA_HV_SERVICE)}") -ErrorAction SilentlyContinue
+        foreach ($name in $env:WADA_HV_SERVICE, "{$($env:WADA_HV_SERVICE)}") {
+            Remove-Item -Path (Join-Path $ServiceKeys $name) -ErrorAction SilentlyContinue
+        }
     }
 
     default { throw "unknown action '$($env:WADA_HV_ACTION)'" }
