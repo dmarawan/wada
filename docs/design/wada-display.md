@@ -14,6 +14,7 @@ the window has focus. Closing it must leave Linux and its disk running.
 |---|---|
 | Run a private Hyprland build with a virtual Aquamarine output and seat | GPU-P exposes `/dev/dxg`. Stock Hyprland still needs a DRM path that this device cannot supply. |
 | Render into a persistent texture using surfaceless EGL on Mesa D3D12 | A real GPU can composite the desktop without driving a physical connector. Verify the renderer in the compositor itself. |
+| Accept one display connection from the selected VM on Windows | Reuse the disk listener's peer VM ID check. The viewer opens without a pairing prompt. |
 | Send changed pixels inline over a dedicated Hyper-V socket | A regular Hyper-V VM lacks WSLg's shared framebuffer infrastructure. Raw pixels give us a lossless reference and measurable costs. |
 | Retain the desktop in a D3D11 texture in an unelevated Windows presenter | Damage can update part of the image even when the next swapchain buffer has undefined contents. |
 | Start with one SDR output, 1280×720 at up to 60 Hz, capped at 1920×1080 | Make bandwidth, latency and memory bounded before adding codecs or monitors. |
@@ -51,7 +52,7 @@ shows how to present a retained image with D3D11.
 Use those ideas with a smaller Wada protocol. Leave out DAX, WSLENV,
 the bundled viewer and the WSL-specific Mesa workaround. The read-only
 WADAGPU disk carries matching driver libraries. It must never carry live
-frames, input or session secrets. Sunshine with NVENC is a useful
+frames or input. Sunshine with NVENC is a useful
 comparison for streaming a CPU-composited desktop, but does not establish
 that Hyprland itself used GPU-P.
 
@@ -81,9 +82,10 @@ targets Hyprland 0.56.2 and Aquamarine 0.15.1. Pin a compatible set for
    and report the GL vendor, renderer and adapter. Refuse software fallback
    in this mode. Repeat the renderer check in Hyprland after startup.
    A successful CUDA or NVENC probe alone says nothing about composition.
-4. Pair through VMConnect as described below, then start the compositor
-   with a private Wayland socket, one virtual output named `WADA-1` and
-   one virtual seat. Use a session-local output override if the Lua config
+4. Start the compositor with a private Wayland socket, one virtual output
+   named `WADA-1` and one virtual seat. Open the Wada window on Windows.
+   The guest launcher connects automatically when the viewer is ready.
+   Use a session-local output override if the Lua config
    names a physical monitor. Leave native packages, login defaults,
    plugins and configuration files intact. Any later prepare integration
    must be opt-in, previewed, journaled and undoable.
@@ -95,51 +97,46 @@ targets Hyprland 0.56.2 and Aquamarine 0.15.1. Pin a compatible set for
 
 ## Connection and trust boundary
 
-Linux listens on an unprivileged `AF_VSOCK` stream port using `hv_sock`.
-Windows initiates `AF_HYPERV` / `HV_PROTOCOL_RAW` to the **exact running VM
-ID** from the selected Wada enrollment. Use a dedicated display port,
-provisionally `0x57414441`, and its service GUID
-`57414441-facb-11e6-bd58-64006a7986d3`. Check for collisions with the
-enrollment's NBD port and other services, and refuse a conflict. Never
-probe the disk listener. The [Linux transport](https://github.com/torvalds/linux/blob/v6.18/net/vmw_vsock/hyperv_transport.c#L295-L346)
-handles host-initiated connections and identifies the host as CID 2.
-Reject other peers. Follow [Microsoft's service registration guidance](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/make-integration-service)
-with a separate, unbraced GUID key. Record ownership and remove only
-Wada's own registration when the last dependent enrollment goes away.
+**Anything in the guest VM is trusted as much as the guest OS itself.**
+As with [mode B disk access](windows-host-hyperv.md), Hyper-V identifies
+the VM. It cannot tell Wada which Linux user or process opened the socket.
+Another process in that VM could connect first, supply the image and
+receive input sent to the focused window. This design accepts that risk.
+It assumes one trusted guest OS per VM and uses no pairing code or TLS.
 
-The host controller authorizes the interactive session owner and supplies
-only the VM identity and endpoint. The viewer runs at normal user privilege.
-Prove on Windows that it can connect with narrowly scoped access. If a
-privileged connect is necessary, have a small broker validate the caller,
-enrollment and running VM, then hand off only that connected stream.
-Never let it connect to a caller-specified GUID. The viewer parses
-frames and manages graphics and input. It never receives a disk handle
-or an elevated token.
+1. When the Windows session owner opens the viewer, the host controller
+   selects the running VM ID from its Wada enrollment. Bind a dedicated
+   `AF_HYPERV` / `HV_PROTOCOL_RAW` listener with `HV_GUID_WILDCARD`.
+   Use the [existing listener's peer check](../../crates/wada-core/src/host/windows/hvsock.rs)
+   on **every** accept, including reconnects. Compare the `VmId` supplied
+   by Hyper-V with the selected VM ID before reading or sending any
+   protocol bytes. Close other connections immediately. Never accept an
+   identity asserted in a guest message.
+2. The guest launcher connects over `AF_VSOCK` to host CID 2 using
+   `hv_sock`. Reserve display port `0x57414441` and service GUID
+   `57414441-facb-11e6-bd58-64006a7986d3` for the prototype. Follow
+   [Microsoft's registration guidance](https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/make-integration-service)
+   with an unbraced GUID key. Check for collisions with NBD and other
+   services before enabling display. Refuse conflicts and remove only
+   Wada's own registration when the last dependent enrollment goes away.
+   Keep the disk listener, stream and lifetime independent.
+3. Allow one viewer and one active display stream. A second click brings
+   the existing window forward. Reject additional streams without
+   displacing the first. Pass only the checked display stream to the
+   unelevated viewer in the owner's Windows session. The viewer never
+   receives disk handles or an elevated token.
 
-**Prototype pairing.** A VM ID selects the machine. A port can still be
-occupied by the wrong process. Have the guest launcher bind first, generate
-a fresh 128-bit random secret and show it once as grouped hex on the guest
-console. Enter it in the Wada window. Use a reviewed TLS 1.3 implementation
-with a [pre-shared key (PSK)](https://www.rfc-editor.org/rfc/rfc9257),
-ephemeral key exchange, a display-specific identity and no early data.
-Scope the secret to one launcher and one boot. The viewer pins the
-selected VM ID before connecting and never tries a second VM. Include
-the port and protocol version in the [PSK importer](https://www.rfc-editor.org/rfc/rfc9258)
-context. Prove library support in the transport spike. No plaintext fallback.
-
-Allow one authenticated viewer. Limit pending handshakes, expire pairing
-after two minutes and invalidate it after three failures. Clear the prompt
-and erase the pairing secret on success. Disable session resumption.
-Never put secrets in command lines, files, logs or environment
-variables. Treat authenticated guest pixels and control messages as
-untrusted. Disable clipboard, file transfer, audio, host command execution
-and global input hooks.
+**All guest data is untrusted on Windows.** Check the type, direction,
+state, sizes and bounds of every message before acting on it. Treat
+pixels strictly as data. Never execute guest-supplied content or use it
+to open a host path. The channel has no clipboard, file transfer, audio
+or host commands. Only the local window can enable input by gaining focus.
 
 ## From a client commit to a Windows frame
 
-The user-session launcher owns the guest socket and TLS state. It hands
-validated input and frame credit to the backend over a private local
-channel. The backend lends it a bounded CPU buffer for each frame, with
+The guest launcher owns the socket. It hands validated input and frame
+credit to the backend over a private local channel. The backend lends
+it a bounded CPU buffer for each frame, with
 explicit release after the sender finishes copying. The guest can keep
 one session running across viewer restarts without granting a new viewer
 access to the Wayland socket.
@@ -188,7 +185,7 @@ the display connection on malformed input or a truncated message.
 
 | Message | Direction | Rule |
 |---|---|---|
-| Hello / Ready | Windows → Linux / Linux → Windows | After authentication, Hello uses generation 0. Ready confirms version, dimensions, refresh and limits at generation 1. |
+| Hello / Ready | Windows → Linux / Linux → Windows | After the peer VM ID check, Hello uses generation 0. Ready confirms version, dimensions, refresh and limits at generation 1. |
 | Frame | Linux → Windows | Sequence and base sequence (u64 each), rectangle count (u32), rectangle list, then tightly packed pixel rows in list order. |
 | Ack | Windows → Linux | Return the outstanding sequence in its generation exactly once. No speculative credit. |
 | Resize / Configured | Windows → Linux / Linux → Windows | Request a size. Guest confirms the accepted size and increments generation after the previous frame drains. |
@@ -232,7 +229,8 @@ by the displayed content dimensions, then scale and clamp into the guest
 pixel range. In a 1600×1000 window a 1280×720 output occupies 1600×900
 with 50-pixel top and bottom bars. The center maps to (640, 360).
 
-Forward physical key transitions, including extended scan codes, through
+Forward input only while the Wada window has focus. Never use global input
+hooks. Map physical key transitions, including extended scan codes, through
 a tested Windows-to-evdev map. Let the guest keyboard layout and repeat
 logic interpret them. Forward absolute motion, buttons and wheel events
 to the virtual seat. Draw the cursor once in the guest and hide the host
@@ -245,18 +243,20 @@ release held keys and buttons, cancel capture and clear pending motion.
 On redisplay or reconnect, require explicit focus before accepting input.
 Treat a Windows session lock as a disconnect. Blank retained pixels and
 discard queued frames on lock and disconnect. Lock the guest session on
-disconnect and require a new authenticated connection and a full frame
+disconnect and require a new VM ID check and a full frame
 of the lock screen before resuming. If locking cannot be confirmed, keep
 the viewer blank and require recovery at the guest console. A reconnect
 must never replay pre-lock pixels. Require a working guest locker before
 starting the interactive prototype.
 
 A closed viewer leaves the compositor alive with capture suspended.
-To reopen, the logged-in owner must request a fresh pairing secret on
-the recovery console. Invalidate any pending pairing on logout, VM
-restart or stop. If the compositor exits, close the viewer and return to
-the console. Only Wada's existing VM lifecycle may decide when to release
-disk locks or detach drives.
+Close the display listener with the window. The guest launcher retries
+with capped backoff while its session exists. Reopening the window
+restarts the listener and shows the guest lock screen once connected.
+On logout, VM restart or stop, discard all display state and resolve
+the current enrollment and VM ID again before accepting a new session.
+If the compositor exits, close the viewer and return to the console.
+Only Wada's VM lifecycle may release disk locks or detach drives.
 
 ## Performance budget and review gates
 
@@ -273,17 +273,21 @@ synchronous readback can stall the compositor. Measure the cost before
 adding a second in-flight frame, asynchronous pixel buffers or a codec.
 
 1. **Transport and viewer.** Use a synthetic color grid and moving square
-   over a local stream, then a disposable Hyper-V guest. Test the proposed
-   pairing, service permissions and throughput with GPU-P disabled.
+   over a local stream, then a disposable Hyper-V guest. Check service
+   permissions and throughput with GPU-P disabled. Verify that opening
+   and reopening the viewer requires no pairing step.
    Verify corners, channels, stride, cursor trails, resize and recovery
    against a full-frame reference after every accepted delta.
 2. **Failure tests.** Fragment and truncate messages at every field.
    Exercise bad lengths, coordinate overflow, unknown generations,
-   duplicate acknowledgements, a wrong VM or secret, slow readers and
-   viewer crashes mid-drag. Assert bounded memory, no stuck input and no
-   stale frame after lock. Run a parallel NBD workload on a throwaway
-   image and prove display failures cannot stop disk service or release
-   locks. Check disk latency under video traffic as well.
+   duplicate acknowledgements, slow readers and viewer crashes mid-drag.
+   Try a different VM before the first connection and on reconnect.
+   Verify it receives no Hello or input. A second stream from the right
+   VM must leave the first undisturbed. Assert bounded memory, no input
+   while unfocused, no stuck keys and no stale frame after lock.
+   Run a parallel NBD workload on a throwaway image and prove display
+   failures cannot stop disk service or release locks. Check disk latency
+   under video traffic as well.
 3. **Guest port.** First prove surfaceless D3D12 with a test scene. Then
    boot the private compositor on a disposable guest with the pinned
    Omarchy stack. Verify the renderer, Lua startup, fractional DPI,

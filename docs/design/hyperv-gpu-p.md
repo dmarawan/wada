@@ -217,18 +217,18 @@ redistribution. No patches, binaries or artwork were imported here.
 
 Run a parallel build in a VM-only session with one virtual monitor and
 the owner's Lua config. Keep VMConnect available for LUKS and recovery.
-Test the backend with a local Unix socket first, then a distinct Hyper-V
-socket service with per-boot credentials bound to the intended VM. Keep
-the disk connection and protocol separate. Use inline frames initially.
-An ordinary Hyper-V guest has no WSLg DAX share, and the read-only transfer
-disk is unsuitable for a live framebuffer.
+Test the backend with a local Unix socket first. For Wada, the guest
+connects to a dedicated Windows listener that [checks the peer VM ID](wada-display.md#connection-and-trust-boundary)
+on every connection. Keep the disk connection and protocol separate.
+Use inline frames initially. An ordinary Hyper-V guest has no WSLg DAX
+share, and the read-only transfer disk is unsuitable for a live framebuffer.
 
 Bound dimensions, rectangle count, lengths and coordinates before allocating
 or copying. Reject overflows, discard stale frames under backpressure,
-request a full refresh on reconnect and release input on focus loss. Disable
-clipboard initially. A 1920×1080×4-byte full frame at 60 Hz needs about
-498 MB/s before framing. Measure damage tracking before considering
-compression. Evaluate NVENC or VA-API for sustained full-screen motion
+request a full refresh on reconnect and release input on focus loss. Exclude
+clipboard, file transfer and host commands. A 1920×1080×4-byte full frame
+at 60 Hz needs about 498 MB/s before framing. Measure damage tracking
+before considering compression. Evaluate NVENC or VA-API for sustained full-screen motion
 only after proving the price of readback and upload. The WSL fork describes
 a separate Mesa upload-heap workaround for WSL 3.0.x. Reproduce the issue
 on plain Hyper-V before considering any Mesa fork.
