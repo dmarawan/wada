@@ -30,11 +30,11 @@ the local file only after the package is listed as `OK`. The checksum detects
 a damaged download. It does not authenticate the publisher.
 
 ```bash
-release=https://github.com/dmarawan/wada/releases/download/v0.1.2
-curl -fLO "$release/wada-0.1.2-1-x86_64.pkg.tar.zst" &&
+release=https://github.com/dmarawan/wada/releases/download/v0.1.3
+curl -fLO "$release/wada-0.1.3-1-x86_64.pkg.tar.zst" &&
 curl -fLO "$release/SHA256SUMS" &&
 sha256sum --ignore-missing -c SHA256SUMS &&
-sudo pacman -U ./wada-0.1.2-1-x86_64.pkg.tar.zst
+sudo pacman -U ./wada-0.1.3-1-x86_64.pkg.tar.zst
 ```
 
 Or build it yourself with Rust 1.88 or newer:
