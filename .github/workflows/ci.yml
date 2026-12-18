@@ -516,3 +516,37 @@ jobs:
             [[ $(modinfo -F vermagic "${module[0]}") == "$release "* ]]
           done
           exit "$failed"
+
+  guest-vsock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build a static guest and the Arch initramfs
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p wada-guest --target x86_64-unknown-linux-musl
+          binary=$PWD/target/x86_64-unknown-linux-musl/release/wada-guest
+          strip "$binary"
+          file "$binary" | grep -E 'static(-pie|ally) linked'
+          hook=$PWD/packaging/mkinitcpio/wada-nbd
+          fixture=$PWD/crates/wada-guest/tests/arch
+          mkdir "$RUNNER_TEMP/arch"
+          docker run --rm \
+            -v "$RUNNER_TEMP/arch:/out" -v "$binary:/usr/bin/wada-guest:ro" \
+            -v "$hook/install:/etc/initcpio/install/wada-nbd:ro" \
+            -v "$hook/run:/etc/initcpio/hooks/wada-nbd:ro" \
+            -v "$fixture/install:/etc/initcpio/install/wada-check:ro" \
+            -v "$fixture/run:/etc/initcpio/hooks/wada-check:ro" \
+            -v "$fixture/build.sh:/build.sh:ro" archlinux:latest bash /build.sh
+      - name: Boot QEMU with just Wada's NBD export over vsock
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 gdisk acl
+          sudo modprobe vhost_vsock
+          sudo udevadm settle
+          sudo setfacl -m "u:$USER:rw" /dev/vhost-vsock
+          WADA_GUEST_FIXTURE="$RUNNER_TEMP/arch" cargo test --locked -p wada-guest --test vsock -- --ignored --exact arch_guest --nocapture

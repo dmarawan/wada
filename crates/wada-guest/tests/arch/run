@@ -1,0 +1,29 @@
+#!/usr/bin/ash
+
+check_disk() {
+    udevadm settle || return 1
+    test "$(cat /sys/block/nbd0/size)" = 32768 || return 1
+    test "$(cat /sys/block/nbd0/queue/logical_block_size)" = 512 || return 1
+    test "$(cat /sys/block/nbd0/nbd0p1/start)" = 2048 || return 1
+    test "$(cat /sys/block/nbd0/nbd0p2/start)" = 12288 || return 1
+    for p in 1 2; do
+        test "$(cat /sys/block/nbd0/nbd0p$p/size)" = 8192 || return 1
+        test -b "/dev/nbd0p$p" || return 1
+    done
+    test ! -e /dev/nbd0p3 || return 1
+    fixture-dd if=/dev/zero of=/dev/nbd0p1 bs=4096 count=1 oflag=direct conv=notrunc,fsync || return 1
+    if fixture-dd if=/dev/zero of=/dev/nbd0p2 bs=4096 count=1 oflag=direct conv=notrunc,fsync 2>/run/refusal; then
+        return 1
+    fi
+    cat /run/refusal
+    grep -Eq 'Input/output error|Operation not permitted' /run/refusal
+}
+
+run_hook() {
+    if check_disk; then
+        echo WADA_VSOCK_PASS
+    else
+        echo WADA_VSOCK_FAIL
+    fi
+    poweroff -f
+}

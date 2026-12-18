@@ -1,0 +1,26 @@
+#!/usr/bin/ash
+
+run_hook() {
+    case " $(cat /proc/cmdline) " in
+        *" wada.nbd="*) ;;
+        *) return 0 ;;
+    esac
+
+    # Only one guest transport will have a matching bus.
+    modprobe vsock
+    modprobe hv_sock 2>/dev/null || :
+    modprobe virtio_pci 2>/dev/null || :
+    modprobe vmw_vsock_virtio_transport 2>/dev/null || :
+    # A probe of the empty nbd0 holds a configuration reference and makes
+    # NBD_CMD_CONNECT return EBUSY. Wait for it before asking for the disk.
+    if modprobe nbd nbds_max=1 max_part=128 &&
+        udevadm settle &&
+        /usr/bin/wada-guest &&
+        udevadm settle; then
+        return 0
+    fi
+
+    # Do not fall through to root lookup on a different disk.
+    echo 'Wada could not attach nbd0. Reboot to retry.' >&2
+    while :; do sleep 60; done
+}
