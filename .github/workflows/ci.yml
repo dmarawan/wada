@@ -349,6 +349,8 @@ jobs:
         run: |
           cargo test --locked -p wada-core --lib --no-run
           cargo build --locked -p wada-cli
+      - name: Read Wada's fixed VHDX through the Windows storage stack
+        run: cargo test --locked -p wada-core --lib host::vmware::boot_disk::tests::windows_reads_fixed_vhdx -- --ignored --exact --nocapture
       - name: Probe raw access to a VHDX laid out like a shared data disk
         shell: pwsh
         run: ./scripts/test-windows-disk-access.ps1
