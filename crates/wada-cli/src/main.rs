@@ -2,6 +2,8 @@
 
 mod prepare;
 mod vm;
+#[cfg(windows)]
+mod windows_vm;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

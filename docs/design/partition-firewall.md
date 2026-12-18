@@ -556,6 +556,11 @@ a guest. Stronger mediation belongs to the hardened profile.
 
 ## Windows host, phase 2
 
+For a Linux guest whose partitions share a disk with Windows' data volumes,
+[windows-host-vmware.md](windows-host-vmware.md) (T47 to T50) proposes a
+generated and independently verified VMware descriptor instead of the
+rejection below. It is under review.
+
 Choose a bounded block server. [VirtualBox's raw partition documentation][vbox]
 describes separate partitioning metadata, **all** entries visible, zeros and ignored
 writes for excluded partitions, and a Windows path needing physical drive access.

@@ -1,8 +1,9 @@
 //! GUIDs as stored on disk by GPT (the first three fields are little-endian).
 
 use std::fmt;
+use std::str::FromStr;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Guid([u8; 16]);
@@ -65,6 +66,57 @@ impl fmt::Debug for Guid {
 impl Serialize for Guid {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseGuidError;
+
+impl fmt::Display for ParseGuidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not a GUID such as 0FC63DAF-8483-4772-8E79-3D69D8477DE4")
+    }
+}
+
+impl std::error::Error for ParseGuidError {}
+
+/// The usual text form, in either case, optionally in braces as Windows
+/// writes it. Nothing else is accepted.
+impl FromStr for Guid {
+    type Err = ParseGuidError;
+
+    fn from_str(text: &str) -> Result<Guid, ParseGuidError> {
+        let t = text
+            .strip_prefix('{')
+            .and_then(|t| t.strip_suffix('}'))
+            .unwrap_or(text);
+        let b = t.as_bytes();
+        let hyphens = [8, 13, 18, 23];
+        if b.len() != 36
+            || (0..36).any(|i| hyphens.contains(&i) != (b[i] == b'-'))
+            || !b.iter().all(|c| *c == b'-' || c.is_ascii_hexdigit())
+        {
+            return Err(ParseGuidError);
+        }
+        let hex: String = t.chars().filter(|c| *c != '-').collect();
+        let byte = |i: usize| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+        let mut d = [0u8; 8];
+        for (i, v) in d.iter_mut().enumerate() {
+            *v = byte(8 + i);
+        }
+        Ok(Guid::from_fields(
+            u32::from_be_bytes([byte(0), byte(1), byte(2), byte(3)]),
+            u16::from_be_bytes([byte(4), byte(5)]),
+            u16::from_be_bytes([byte(6), byte(7)]),
+            d,
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for Guid {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Guid, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
     }
 }
 
@@ -160,6 +212,33 @@ pub mod types {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parses_what_it_prints_and_nothing_looser() {
+        let esp = super::types::EFI_SYSTEM;
+        assert_eq!(esp.to_string().parse::<super::Guid>(), Ok(esp));
+        for text in [
+            "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+            "{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}",
+        ] {
+            assert_eq!(text.parse::<super::Guid>(), Ok(esp), "{text}");
+        }
+        for text in [
+            "",
+            "C12A7328F81F11D2BA4B00A0C93EC93B",
+            "{C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93",
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93BB",
+            "C12A732-8F81F-11D2-BA4B-00A0C93EC93B",
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC9+B",
+            "+12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            " C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+        ] {
+            assert!(text.parse::<super::Guid>().is_err(), "{text}");
+        }
+        let json = serde_json::to_string(&esp).unwrap();
+        assert_eq!(serde_json::from_str::<super::Guid>(&json).unwrap(), esp);
+    }
+
     use super::types;
 
     #[test]

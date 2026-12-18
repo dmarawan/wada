@@ -26,11 +26,15 @@ pub struct EnrollOptions {
     /// Another partition the VM may write, such as Windows' recovery partition. Repeatable.
     #[arg(long = "dedicated", value_name = "PARTITION")]
     pub dedicated: Vec<PathBuf>,
+    /// On a Windows host: the number of the disk that holds Linux, as Disk
+    /// Management shows it. Asked for when several disks hold Linux.
+    #[arg(long, value_name = "NUMBER", conflicts_with_all = ["system", "esp", "dedicated"])]
+    pub disk: Option<u32>,
     /// The desktop user who will start the VM. Defaults to the user who ran sudo.
     #[arg(long, value_name = "NAME")]
     pub user: Option<String>,
     /// Remove this enrollment instead (its record and private ESP).
-    #[arg(long, value_name = "ID", conflicts_with_all = ["system", "esp", "dedicated"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["system", "esp", "dedicated", "disk"])]
     pub remove: Option<String>,
     /// The VM's memory, such as 8G or 6144M. Defaults to half the host's, at most 16G.
     #[arg(long, value_parser = parse_memory, conflicts_with = "remove")]
@@ -148,8 +152,11 @@ pub use linux::{enroll, start, status, stop, view};
 #[cfg(not(target_os = "linux"))]
 mod other {
     use super::*;
-    const MESSAGE: &str = "starting the other system needs a Linux host for now \
-        (the Windows host engine is T40)";
+    #[cfg(windows)]
+    const MESSAGE: &str = "on a Windows host the VM runs in VMware's window: \
+        view it and shut Linux down there";
+    #[cfg(not(windows))]
+    const MESSAGE: &str = "starting the other system needs a Linux or Windows host";
     pub fn enroll(_: EnrollOptions) -> Result<()> {
         bail!(MESSAGE)
     }
@@ -166,8 +173,12 @@ mod other {
         bail!(MESSAGE)
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub use crate::windows_vm::{enroll, start};
+#[cfg(not(any(target_os = "linux", windows)))]
 pub use other::{enroll, start, status, stop, view};
+#[cfg(windows)]
+pub use other::{status, stop, view};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -246,6 +257,10 @@ mod linux {
         ensure!(
             uid() == 0,
             "enrollment writes root-owned files: run it as sudo wada enroll"
+        );
+        ensure!(
+            o.disk.is_none(),
+            "--disk is for a Windows host; on Linux, name the Windows partition with --system"
         );
         let mut command = Command::new(SERVICE);
         if let Some(id) = &o.remove {

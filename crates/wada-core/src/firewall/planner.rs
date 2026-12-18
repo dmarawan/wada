@@ -11,7 +11,7 @@ use super::{Device, ValidatedLayout};
 use crate::gpt::{GptError, GptPartition, GptTable};
 use crate::guid::{Guid, types};
 
-mod encode;
+pub(crate) mod encode;
 #[cfg(test)]
 mod tests;
 

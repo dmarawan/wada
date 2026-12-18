@@ -78,13 +78,16 @@ pub fn read<R: Read + Seek>(reader: &mut R, geometry: Geometry) -> Result<GptTab
 
 fn check_pmbr(mbr: &[u8], last: u64) -> Result<(), GptError> {
     // CHS encodings vary across tools. Check the authoritative LBA fields
-    // and reject any secondary record, including a hybrid MBR.
-    if mbr[440..446] != [0; 6]
-        || mbr[510..512] != [0x55, 0xaa]
+    // and reject any secondary record, including a hybrid MBR. Bytes before
+    // the first record are boot code and a disk signature, which UEFI
+    // ignores and Windows fills in. Windows also sizes the record 0xFFFFFFFF
+    // on every disk; that still covers the whole disk.
+    let size = u32_at(mbr, 458);
+    if mbr[510..512] != [0x55, 0xaa]
         || mbr[446] != 0
         || mbr[450] != 0xee
         || u32_at(mbr, 454) != 1
-        || u32_at(mbr, 458) != u32::try_from(last).unwrap_or(u32::MAX)
+        || (size != u32::try_from(last).unwrap_or(u32::MAX) && size != u32::MAX)
         || mbr[462..510]
             .iter()
             .chain(&mbr[512..])
@@ -179,7 +182,10 @@ fn check_entries(
         if start < first || stop > last || start > stop {
             return Err(GptError::Invalid("partition outside usable range"));
         }
-        if !start.is_multiple_of(alignment) || !(stop + 1).is_multiple_of(alignment) {
+        // The drive rewrites whole physical sectors. A partition's first and
+        // last physical sectors may hold free space, never GPT metadata;
+        // sharing with another partition is checked below.
+        if start / alignment * alignment < first || (stop / alignment + 1) * alignment - 1 > last {
             return Err(GptError::Invalid("partition shares a physical sector"));
         }
         // Never admit a name the diagnostic decoder would replace or truncate.
@@ -196,6 +202,12 @@ fn check_entries(
     ranges.sort_unstable();
     if ranges.windows(2).any(|w| w[0].1 >= w[1].0) {
         return Err(GptError::Invalid("overlapping partitions"));
+    }
+    if ranges
+        .windows(2)
+        .any(|w| w[0].1 / alignment >= w[1].0 / alignment)
+    {
+        return Err(GptError::Invalid("partition shares a physical sector"));
     }
     Ok(())
 }

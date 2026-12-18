@@ -18,28 +18,35 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_READY,
-    ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
+    ERROR_GEN_FAILURE, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
+    ERROR_NOT_READY, ERROR_NOT_SUPPORTED, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
     GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, GetVolumePathNamesForVolumeNameW,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, QueryDosDeviceW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    DISK_EXTENT, DISK_GEOMETRY, DISK_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_PROPERTY_QUERY, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    DISK_EXTENT, DISK_GEOMETRY, DISK_GEOMETRY_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+    StorageAccessAlignmentProperty, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
 use super::sector_reader::SectorReader;
+use super::windows_admit;
+pub use super::windows_admit::{AdmitError, Lock};
 use super::windows_data::{
     self as data, Volume, apply_volumes, from_wide, locate_volume, parse_device_model,
-    parse_disk_extents, parse_geometry, split_multi_sz,
+    parse_disk_extents, parse_geometry, parse_physical_sector, parse_serial, split_multi_sz,
 };
-use crate::gpt::COMMON_SECTOR_SIZES;
+use crate::firewall::vmdk;
+use crate::gpt::strict::{self, Geometry};
+use crate::gpt::{COMMON_SECTOR_SIZES, GptTable};
+use crate::guid::Guid;
 use crate::scan::{DiskScan, Scan, Source, scan_disk};
 
 // The parsers in `windows_data` read these structures by byte offset. Make
@@ -58,6 +65,13 @@ const _: () = {
     );
     assert!(
         offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset) == data::DESCRIPTOR_PRODUCT_OFFSET
+    );
+    assert!(
+        offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset) == data::DESCRIPTOR_SERIAL_OFFSET
+    );
+    assert!(
+        offset_of!(STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, BytesPerPhysicalSector)
+            == data::ALIGNMENT_PHYSICAL
     );
 };
 
@@ -386,3 +400,295 @@ fn to_wide(s: &str) -> Vec<u16> {
 fn with_context(err: io::Error, volume: &str) -> io::Error {
     io::Error::new(err.kind(), format!("volume {volume}: {err}"))
 }
+
+// T48: a disk shared with a Linux guest. See docs/design/windows-host-vmware.md.
+
+/// How an enrollment names its disk. Drive numbers change between boots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskIdentity {
+    pub disk_guid: Guid,
+    pub bytes: u64,
+    /// Compared when known. Virtual disks often have none.
+    pub serial: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundDisk {
+    pub number: u32,
+    pub geometry: Geometry,
+    pub table: GptTable,
+    pub serial: Option<String>,
+}
+
+/// Holds a volume locked and dismounted. Windows refuses raw writes into a
+/// mounted volume, and remounts it once this is dropped.
+pub struct VolumeLock {
+    _device: File,
+    pub volume: String,
+}
+
+/// An admitted disk and the locks that must outlive the VM.
+pub struct Admission {
+    pub disk: FoundDisk,
+    pub locks: Vec<VolumeLock>,
+}
+
+/// Reads `\\.\PhysicalDrive{number}`'s GPT strictly. `None` when there is no
+/// such disk; an error when it cannot be read or has no valid GPT.
+fn read_disk(number: u32) -> io::Result<Option<FoundDisk>> {
+    let path = format!(r"\\.\PhysicalDrive{number}");
+    let device = match open_device(&path, Access::QueryOnly) {
+        Ok(device) => device,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let (logical, bytes) = parse_geometry(&query(
+        &device,
+        IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+        None::<&()>,
+        512,
+    )?);
+    let (Some(logical), Some(bytes)) = (logical, bytes) else {
+        return Err(io::Error::other("the disk reported no geometry"));
+    };
+    let property = |id| STORAGE_PROPERTY_QUERY {
+        PropertyId: id,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // Without a reported physical sector size, assume 4 KiB: a larger value
+    // only makes the shared-sector check stricter.
+    let physical = query(
+        &device,
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        Some(&property(StorageAccessAlignmentProperty)),
+        64,
+    )
+    .ok()
+    .and_then(|b| parse_physical_sector(&b))
+    .unwrap_or(4096)
+    .max(logical);
+    let serial = query(
+        &device,
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        Some(&property(StorageDeviceProperty)),
+        4096,
+    )
+    .ok()
+    .and_then(|b| parse_serial(&b));
+    let geometry = Geometry {
+        bytes,
+        logical,
+        physical,
+        alignment_offset: 0,
+    };
+    let file = open_device(&path, Access::Read)?;
+    let mut reader = SectorReader::new(file, Some(logical), Some(bytes));
+    let table = strict::read(&mut reader, geometry).map_err(io::Error::other)?;
+    Ok(Some(FoundDisk {
+        number,
+        geometry,
+        table,
+        serial,
+    }))
+}
+
+/// The one disk that matches `id`. Two matches (a cloned disk) are refused.
+pub fn find_disk(id: &DiskIdentity) -> io::Result<FoundDisk> {
+    let mut found: Vec<FoundDisk> = list_disks()
+        .into_iter()
+        .filter(|disk| {
+            disk.table.disk_guid == id.disk_guid
+                && disk.geometry.bytes == id.bytes
+                && (id.serial.is_none() || disk.serial == id.serial)
+        })
+        .collect();
+    match found.len() {
+        1 => Ok(found.remove(0)),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "the enrolled disk is not attached, or its partition table changed",
+        )),
+        _ => Err(io::Error::other(
+            "more than one disk has the enrolled disk's identity",
+        )),
+    }
+}
+
+/// The volumes of the running Windows and of its boot (system) partition.
+pub fn system_volume_names(volumes: &[Volume]) -> io::Result<Vec<String>> {
+    let mut names = vec![windows_volume_name()?];
+    // HKLM\SYSTEM\Setup\SystemPartition names the boot partition's device,
+    // such as \Device\HarddiskVolume1.
+    let key = to_wide(r"SYSTEM\Setup");
+    let value = to_wide("SystemPartition");
+    let mut buf = vec![0u16; 512];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: key and value are NUL-terminated; buf is valid for len bytes.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let system = from_wide(&buf);
+    for v in volumes {
+        // QueryDosDeviceW takes `Volume{GUID}`, without `\\?\` and the
+        // trailing backslash.
+        let short = v.name.trim_start_matches(r"\\?\").trim_end_matches('\\');
+        let short = to_wide(short);
+        let mut target = vec![0u16; 1024];
+        // SAFETY: short is NUL-terminated; target is valid for its length.
+        let n =
+            unsafe { QueryDosDeviceW(short.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+        if n != 0 && from_wide(&target).eq_ignore_ascii_case(&system) {
+            names.push(v.name.clone());
+        }
+    }
+    if names.len() < 2 {
+        return Err(io::Error::other(
+            "could not find the volume of Windows' boot partition",
+        ));
+    }
+    Ok(names)
+}
+
+/// Locks and dismounts `name` (`\\?\Volume{GUID}\`) for as long as the result
+/// lives. Fails if anything has the volume open.
+pub fn lock_volume(name: &str) -> io::Result<VolumeLock> {
+    let device = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(name.trim_end_matches('\\'))
+        .map_err(|e| with_context(e, name))?;
+    query(&device, FSCTL_LOCK_VOLUME, None::<&()>, 0).map_err(|e| with_context(e, name))?;
+    query(&device, FSCTL_DISMOUNT_VOLUME, None::<&()>, 0).map_err(|e| with_context(e, name))?;
+    Ok(VolumeLock {
+        _device: device,
+        volume: name.to_owned(),
+    })
+}
+
+/// IOCTL_VOLUME_IS_OFFLINE and IOCTL_VOLUME_ONLINE, from ntddvol.h.
+const IOCTL_VOLUME_IS_OFFLINE: u32 = 0x0056_0010;
+const IOCTL_VOLUME_ONLINE: u32 = 0x0056_C008;
+
+/// Whether Windows has the volume `name` (`\\?\Volume{GUID}\`) offline.
+/// Reads still reach an offline volume's sectors through the disk, but
+/// Windows fails every write there with "The device is not ready", even
+/// while VMware holds the volume's lock: a guest then boots and stalls on its
+/// first write. Opening the volume for no data access neither mounts it nor
+/// needs its lock.
+pub fn volume_offline(name: &str) -> io::Result<bool> {
+    let device = OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(name.trim_end_matches('\\'))
+        .map_err(|e| with_context(e, name))?;
+    match query(&device, IOCTL_VOLUME_IS_OFFLINE, None::<&()>, 0) {
+        Ok(_) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(ERROR_GEN_FAILURE as i32) => Ok(false),
+        Err(e) => Err(with_context(e, name)),
+    }
+}
+
+/// Brings the volume `name` back online: Windows' own state for it, which
+/// changes nothing on the disk.
+pub fn bring_online(name: &str) -> io::Result<()> {
+    let device = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(name.trim_end_matches('\\'))
+        .map_err(|e| with_context(e, name))?;
+    query(&device, IOCTL_VOLUME_ONLINE, None::<&()>, 0).map_err(|e| with_context(e, name))?;
+    Ok(())
+}
+
+/// Every disk with a GPT the strict reader accepts. Disks it refuses are
+/// left out: Wada cannot share them.
+pub fn list_disks() -> Vec<FoundDisk> {
+    let mut found = Vec::new();
+    let mut missing = 0;
+    for number in 0..MAX_DISKS {
+        match read_disk(number) {
+            Ok(Some(disk)) => {
+                missing = 0;
+                found.push(disk);
+            }
+            Ok(None) => {
+                missing += 1;
+                if missing >= MAX_MISSING_IN_A_ROW {
+                    break;
+                }
+            }
+            Err(_) => missing = 0,
+        }
+    }
+    found
+}
+
+/// Finds the enrolled disk and checks that a Linux guest may have the
+/// approved partitions, changing nothing. Returns the disk and the volumes
+/// that starting would lock.
+pub fn check_disk(id: &DiskIdentity, approved: &[Guid]) -> io::Result<(FoundDisk, Vec<String>)> {
+    let disk = find_disk(id)?;
+    let volumes = list_volumes()?;
+    let system = system_volume_names(&volumes)?;
+    let plan = windows_admit::admit(disk.number, &disk.table, approved, &volumes, &system)
+        .map_err(io::Error::other)?;
+    Ok((disk, plan.into_iter().map(|l| l.volume).collect()))
+}
+
+/// Finds the enrolled disk, checks that a Linux guest may have the approved
+/// partitions, and locks their volumes. The GPT is read again under the
+/// locks and must not have changed.
+pub fn admit_disk(id: &DiskIdentity, approved: &[Guid]) -> io::Result<Admission> {
+    let (disk, volumes) = check_disk(id, approved)?;
+    let locks = volumes
+        .iter()
+        .map(|v| lock_volume(v))
+        .collect::<io::Result<Vec<_>>>()?;
+    if !unchanged(&disk)? {
+        return Err(io::Error::other(
+            "the disk changed while Wada was locking its partitions",
+        ));
+    }
+    Ok(Admission { disk, locks })
+}
+
+/// The disk's GPT metadata: its sectors before the first usable LBA and
+/// after the last. VMware compares its copy of the partition table with
+/// these and refuses to start if they differ.
+pub fn read_metadata(disk: &FoundDisk) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let sector = disk.geometry.logical;
+    let sectors = disk.geometry.bytes / sector;
+    let mut file = open_device(&format!(r"\\.\PhysicalDrive{}", disk.number), Access::Read)?;
+    let mut read = |at: u64, n: u64| -> io::Result<Vec<u8>> {
+        let mut buf = vec![0; (n * sector) as usize];
+        file.seek(SeekFrom::Start(at * sector))?;
+        file.read_exact(&mut buf)?;
+        Ok(buf)
+    };
+    let lba1 = read(1, 1)?;
+    let (head, tail) = vmdk::metadata_sectors(&lba1, sectors).map_err(io::Error::other)?;
+    Ok((read(0, head)?, read(sectors - tail, tail)?))
+}
+
+/// Whether the disk still has the same number, size and GPT.
+pub fn unchanged(disk: &FoundDisk) -> io::Result<bool> {
+    Ok(read_disk(disk.number)?.as_ref() == Some(disk))
+}
+
+#[cfg(test)]
+mod shared_disk_tests;

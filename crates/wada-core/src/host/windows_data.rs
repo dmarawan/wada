@@ -160,6 +160,32 @@ pub fn parse_device_model(buf: &[u8]) -> Option<String> {
     }
 }
 
+/// Byte offset of `SerialNumberOffset` in `STORAGE_DEVICE_DESCRIPTOR`.
+pub const DESCRIPTOR_SERIAL_OFFSET: usize = 24;
+
+/// The disk's serial number from a `STORAGE_DEVICE_DESCRIPTOR` buffer, trimmed.
+/// Virtual disks often have none.
+pub fn parse_serial(buf: &[u8]) -> Option<String> {
+    let offset = u32_at(buf, DESCRIPTOR_SERIAL_OFFSET)? as usize;
+    if offset == 0 || offset >= buf.len() {
+        return None;
+    }
+    let bytes = &buf[offset..];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let text = String::from_utf8_lossy(&bytes[..end]).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+/// Byte offset of `BytesPerPhysicalSector` in
+/// `STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR`.
+pub const ALIGNMENT_PHYSICAL: usize = 20;
+
+pub fn parse_physical_sector(buf: &[u8]) -> Option<u64> {
+    u32_at(buf, ALIGNMENT_PHYSICAL)
+        .filter(|s| s.is_power_of_two() && *s >= 512)
+        .map(u64::from)
+}
+
 /// Splits a `REG_MULTI_SZ`-style list (strings separated by NULs, ending with
 /// an empty string), as `GetVolumePathNamesForVolumeNameW` returns it.
 pub fn split_multi_sz(wide: &[u16]) -> Vec<String> {

@@ -11,7 +11,7 @@ const ENTRY: usize = 128;
 const ARRAY: usize = ENTRY * SLOTS as usize;
 const HEADER: usize = 92;
 
-pub(super) fn metadata(
+pub(crate) fn metadata(
     view: &GptTable,
     geometry: Geometry,
 ) -> Result<(Vec<u8>, Vec<u8>), PlanError> {
@@ -107,11 +107,11 @@ fn protective_mbr(mbr: &mut [u8], last: u64) {
 
 /// A sparse read-only view for the independent parser. Any read outside
 /// the two private regions is an error, even on a multi-terabyte image.
-struct Metadata<'a> {
-    primary: &'a [u8],
-    backup: &'a [u8],
-    bytes: u64,
-    pos: u64,
+pub(crate) struct Metadata<'a> {
+    pub(crate) primary: &'a [u8],
+    pub(crate) backup: &'a [u8],
+    pub(crate) bytes: u64,
+    pub(crate) pos: u64,
 }
 
 impl Seek for Metadata<'_> {
@@ -128,12 +128,12 @@ impl Seek for Metadata<'_> {
 
 impl Read for Metadata<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let base = self.bytes - MIB;
+        let base = self.bytes - self.backup.len() as u64;
         let mut source = if self.pos >= self.bytes {
             return Ok(0);
         } else if self.pos >= base {
             &self.backup[(self.pos - base) as usize..]
-        } else if self.pos < MIB {
+        } else if self.pos < self.primary.len() as u64 {
             &self.primary[self.pos as usize..]
         } else {
             return Err(io::Error::other("GPT references non-metadata bytes"));

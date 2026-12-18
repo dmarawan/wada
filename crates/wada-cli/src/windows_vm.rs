@@ -1,0 +1,766 @@
+//! `wada enroll` and `wada start` on a Windows host (T49): boot the Linux of
+//! this dual boot in VMware Workstation, from its own partitions on the disk
+//! Windows shares with it. Everything else on that disk stays out of the
+//! VM's reach. See docs/design/windows-host-vmware.md.
+
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use wada_core::firewall::vmdk::{self, LINUX_TYPES, Names, VmdkPlan};
+use wada_core::gpt::GptPartition;
+use wada_core::guid::{Guid, types};
+use wada_core::host::vmware::{self, Network, Settings};
+use wada_core::host::windows::{self as win, DiskIdentity, FoundDisk};
+
+use crate::vm::EnrollOptions;
+
+const ELEVATED: &str = "run from an elevated administrator terminal";
+/// The folder ACL: owned by Administrators, full control for SYSTEM and
+/// Administrators, read for everyone else, nothing inherited from above.
+const SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
+/// Each file Wada writes for VMware: the same, without inheritance, so no
+/// folder ACE and no creator-owner rule can make it writable to the user.
+const FILE_SDDL: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)";
+
+/// What `wada enroll` records. The disk is found again by identity before
+/// every start; its drive number is never stored.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+struct Enrollment {
+    disk_guid: Guid,
+    bytes: u64,
+    serial: Option<String>,
+    /// Unique GUIDs of the partitions the VM may use.
+    partitions: Vec<Guid>,
+    memory_mib: u32,
+    cpus: u8,
+    /// "internet" or "none".
+    network: String,
+}
+
+impl Enrollment {
+    fn identity(&self) -> DiskIdentity {
+        DiskIdentity {
+            disk_guid: self.disk_guid,
+            bytes: self.bytes,
+            serial: self.serial.clone(),
+        }
+    }
+
+    fn settings(&self) -> Result<Settings<'static>> {
+        Ok(Settings {
+            name: "Wada: Linux",
+            memory_mib: self.memory_mib,
+            cpus: self.cpus,
+            network: match self.network.as_str() {
+                "internet" => Network::Nat,
+                "none" => Network::Off,
+                other => bail!("the enrollment has an unknown network {other:?}"),
+            },
+        })
+    }
+}
+
+fn root() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("Wada")
+}
+
+fn enrolled_dir() -> PathBuf {
+    root().join("enrolled")
+}
+
+fn vm_dir(id: &str) -> PathBuf {
+    root().join("vmware").join(id)
+}
+
+/// Creates `dir` if needed and gives it [`SDDL`]. Refuses a link or junction,
+/// before and after, so nothing is written through one.
+fn protect(dir: &Path) -> Result<()> {
+    secure(dir, SDDL, true)
+}
+
+/// The VM folder: as [`protect`], and the user Wada runs as may also add
+/// files and folders, never change or remove Wada's. VMware's VM process
+/// writes its log, UEFI variables and lock files there as that user, and
+/// owns what it creates.
+fn protect_vm(dir: &Path) -> Result<()> {
+    let user = user_sid()?;
+    let sddl = format!(
+        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)\
+         (A;;0x100006;;;{user})(A;OICIIO;FA;;;CO)"
+    );
+    secure(dir, &sddl, true)
+}
+
+/// The string SID of the user this process runs as.
+fn user_sid() -> Result<String> {
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the current-process pseudo handle is always valid.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut buf = vec![0u64; 128];
+    let mut len = 0u32;
+    // SAFETY: `buf` is valid and aligned for `buf.len() * 8` bytes.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            (buf.len() * 8) as u32,
+            &mut len,
+        )
+    };
+    let err = io::Error::last_os_error();
+    // SAFETY: `token` was opened above and is closed once.
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        return Err(err.into());
+    }
+    // SAFETY: GetTokenInformation filled `buf` with a TOKEN_USER.
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut text: *mut u16 = ptr::null_mut();
+    // SAFETY: `sid` points into `buf`; `text` receives a LocalAlloc'd string.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: `text` is NUL-terminated and freed once, after copying.
+    let sid = unsafe {
+        let n = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+        LocalFree(text.cast());
+        s
+    };
+    ensure!(
+        sid.starts_with("S-1-")
+            && sid
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-' || b == b'S'),
+        "unexpected user SID {sid}"
+    );
+    Ok(sid)
+}
+
+/// Gives `path` the owner and DACL in `sddl`. A folder is created if
+/// missing; a link or junction is refused, before and after.
+fn secure(dir: &Path, sddl: &str, folder: bool) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1, SE_FILE_OBJECT,
+        SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID,
+    };
+    use windows_sys::core::BOOL;
+
+    let plain = |dir: &Path| -> Result<bool> {
+        match fs::symlink_metadata(dir) {
+            Ok(m) => {
+                ensure!(
+                    m.is_dir() == folder && !m.file_type().is_symlink(),
+                    "{} is not a plain {}; remove it and try again",
+                    dir.display(),
+                    if folder { "folder" } else { "file" }
+                );
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| dir.display().to_string()),
+        }
+    };
+    if !plain(dir)? {
+        ensure!(folder, "{} is missing", dir.display());
+        fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let sddl: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `sddl` is NUL-terminated; `sd` receives a LocalAlloc'd
+    // descriptor that is freed below.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut owner: PSID = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let (mut present, mut defaulted): (BOOL, BOOL) = (0, 0);
+    // SAFETY: `sd` is the valid descriptor made above; the pointers it
+    // returns point into it and are used before it is freed.
+    let status = unsafe {
+        if GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0
+            || GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(SetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                ptr::null_mut(),
+                dacl,
+                ptr::null(),
+            ))
+        }
+    };
+    // SAFETY: `sd` came from LocalAlloc and is not used after this.
+    unsafe { LocalFree(sd) };
+    match status? {
+        0 => {}
+        err => {
+            return Err(io::Error::from_raw_os_error(err as i32))
+                .with_context(|| format!("securing {}", dir.display()));
+        }
+    }
+    ensure!(plain(dir)?, "{} disappeared", dir.display());
+    Ok(())
+}
+
+fn protect_tree() -> Result<()> {
+    protect(&root()).context(ELEVATED)?;
+    protect(&enrolled_dir())?;
+    protect(&root().join("vmware"))
+}
+
+fn ask(question: &str) -> Result<String> {
+    print!("{question} ");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().lock().read_line(&mut line)?;
+    Ok(line.trim().to_owned())
+}
+
+fn confirm(question: &str) -> Result<()> {
+    if !matches!(ask(question)?.as_str(), "y" | "Y" | "yes") {
+        bail!("cancelled; nothing was changed");
+    }
+    Ok(())
+}
+
+fn gib(bytes: u64) -> String {
+    format!("{:.1} GiB", bytes as f64 / f64::from(1u32 << 30))
+}
+
+fn kind(p: &GptPartition) -> &'static str {
+    match p.type_guid {
+        t if t == types::EFI_SYSTEM => "EFI system",
+        t if t == types::LINUX_SWAP => "Linux swap",
+        t if t == types::LINUX_LUKS => "Linux (encrypted)",
+        _ => "Linux",
+    }
+}
+
+fn network_text(network: &str) -> &'static str {
+    if network == "none" {
+        "none (no network adapter)"
+    } else {
+        "internet and LAN through VMware NAT, not this computer's local-only services"
+    }
+}
+
+fn host_memory_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        // SAFETY: an all-zero MEMORYSTATUSEX is valid.
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `status` is valid for writes and its length is set.
+    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status.ullTotalPhys >> 20)
+}
+
+/// Half the host's memory in 512 MiB steps, at least 2 GiB, at most 16 GiB.
+fn default_memory(host_mib: Option<u64>) -> u32 {
+    let half = host_mib.map_or(4096, |m| m / 2 / 512 * 512);
+    half.clamp(2048, 16384) as u32
+}
+
+fn default_cpus() -> u8 {
+    let n = thread::available_parallelism().map_or(2, |n| n.get());
+    (n / 2).clamp(1, 8) as u8
+}
+
+/// The partitions a Linux guest may have.
+fn linux_partitions(disk: &FoundDisk) -> Vec<&GptPartition> {
+    disk.table
+        .partitions
+        .iter()
+        .filter(|p| LINUX_TYPES.contains(&p.type_guid))
+        .collect()
+}
+
+fn describe(disk: &FoundDisk, approved: &[Guid], plan: &VmdkPlan, locks: &[String]) {
+    let sector = disk.table.sector_size;
+    println!(
+        "Disk: \\\\.\\PhysicalDrive{} ({}, serial {})",
+        disk.number,
+        gib(disk.geometry.bytes),
+        disk.serial.as_deref().unwrap_or("none")
+    );
+    println!("The VM may read and write:");
+    for p in disk.table.partitions.iter() {
+        if approved.contains(&p.unique_guid) {
+            println!(
+                "  partition {}: {}, {}",
+                p.number,
+                kind(p),
+                gib((p.last_lba - p.first_lba + 1) * sector)
+            );
+        }
+    }
+    println!("Everything else on the disk is not there for the VM:");
+    for p in disk.table.partitions.iter() {
+        if !approved.contains(&p.unique_guid) {
+            println!(
+                "  partition {}: {} ({}), no access",
+                p.number,
+                p.name,
+                gib((p.last_lba - p.first_lba + 1) * sector)
+            );
+        }
+    }
+    let rows = plan.rows().len();
+    println!(
+        "  The VM sees the disk's partition table, but these partitions read as zeros and \
+         nothing it writes there reaches the disk ({rows} pieces, checked before every start)."
+    );
+    if locks.is_empty() {
+        println!("Windows has no volume on these partitions.");
+    } else {
+        println!(
+            "Windows has {} volume(s) on these partitions, mounted nowhere; VMware locks \
+             and dismounts them while the VM runs.",
+            locks.len()
+        );
+    }
+}
+
+pub fn enroll(o: EnrollOptions) -> Result<()> {
+    ensure!(
+        o.system.is_none() && o.esp.is_none() && o.dedicated.is_empty() && o.user.is_none(),
+        "--system, --esp, --dedicated and --user are for a Linux host; \
+         on Windows, wada enroll finds the disk that holds your Linux"
+    );
+    protect_tree()?;
+    if let Some(id) = o.remove {
+        return remove(&id);
+    }
+    let network = match o.network.as_deref() {
+        None | Some("internet") => "internet",
+        Some("none") => "none",
+        _ => bail!(
+            "VMware cannot reach services that listen only on this computer's localhost; \
+             use --network internet or none"
+        ),
+    };
+    let disks: Vec<FoundDisk> = win::list_disks()
+        .into_iter()
+        .filter(|d| {
+            linux_partitions(d)
+                .iter()
+                .any(|p| p.type_guid != types::EFI_SYSTEM)
+        })
+        .collect();
+    let disk = match (o.disk, disks.len()) {
+        (Some(n), _) => disks.into_iter().find(|d| d.number == n).with_context(|| {
+            format!("disk {n} has no Linux partition or no partition table Wada can read")
+        })?,
+        (None, 0) => bail!("no disk has a Linux partition and a partition table Wada can read"),
+        (None, 1) => disks.into_iter().next().unwrap(),
+        (None, _) => {
+            println!("Disks with a Linux partition:");
+            for d in &disks {
+                println!("  {}: {}", d.number, gib(d.geometry.bytes));
+            }
+            let n: u32 = ask("Which disk number?")?
+                .parse()
+                .context("not a disk number")?;
+            disks
+                .into_iter()
+                .find(|d| d.number == n)
+                .context("not one of those disks")?
+        }
+    };
+    let id = disk.table.disk_guid.to_string()[..8].to_ascii_lowercase();
+    let record = enrolled_dir().join(format!("{id}.json"));
+    ensure!(
+        !record.exists(),
+        "this disk is already enrolled as {id}; remove it first with wada enroll --remove {id}"
+    );
+    let approved: Vec<Guid> = linux_partitions(&disk)
+        .iter()
+        .map(|p| p.unique_guid)
+        .collect();
+    let mut e = Enrollment {
+        disk_guid: disk.table.disk_guid,
+        bytes: disk.geometry.bytes,
+        serial: disk.serial.clone(),
+        partitions: approved.clone(),
+        memory_mib: o
+            .memory
+            .unwrap_or_else(|| default_memory(host_memory_mib())),
+        cpus: o.cpus.unwrap_or_else(default_cpus),
+        network: network.to_owned(),
+    };
+    e.memory_mib = e.memory_mib / 4 * 4;
+    vmware::vmx(&e.settings()?)?;
+    let (disk, locks) = win::check_disk(&e.identity(), &approved)?;
+    let (head, tail) = win::read_metadata(&disk)?;
+    let plan = vmdk::plan(&disk.table, disk.geometry, &approved, head, tail)?;
+    describe(&disk, &approved, &plan, &locks);
+    println!(
+        "Memory: {} MiB, CPUs: {}, network: {}",
+        e.memory_mib,
+        e.cpus,
+        network_text(network)
+    );
+    if !o.yes {
+        confirm("Enroll this disk for wada start? [y/N]")?;
+    }
+    let vm = vm_dir(&id);
+    if fs::symlink_metadata(&vm).is_ok() {
+        fs::remove_dir_all(&vm).with_context(|| format!("removing an old {}", vm.display()))?;
+    }
+    protect_vm(&vm)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&record)?;
+    file.write_all(serde_json::to_string_pretty(&e)?.as_bytes())?;
+    file.sync_all()?;
+    println!("Enrolled as {id}. Start it with: wada start");
+    Ok(())
+}
+
+fn remove(id: &str) -> Result<()> {
+    ensure!(
+        id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "no enrollment {id}"
+    );
+    let record = enrolled_dir().join(format!("{id}.json"));
+    ensure!(record.exists(), "no enrollment {id}");
+    let vm = vm_dir(id);
+    if fs::symlink_metadata(&vm).is_ok() {
+        fs::remove_dir_all(&vm)?;
+    }
+    fs::remove_file(&record)?;
+    println!("Removed enrollment {id} and its VM folder. The disk was not touched.");
+    Ok(())
+}
+
+fn load(id: Option<String>) -> Result<(String, Enrollment)> {
+    let mut found = Vec::new();
+    for entry in fs::read_dir(enrolled_dir())? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        if let Some(stem) = name.strip_suffix(".json") {
+            found.push(stem.to_owned());
+        }
+    }
+    let id = choose(id, &found)?;
+    let text = fs::read_to_string(enrolled_dir().join(format!("{id}.json")))?;
+    Ok((id, serde_json::from_str(&text)?))
+}
+
+/// The enrollment to start: the one named, or the only one there is.
+fn choose(id: Option<String>, found: &[String]) -> Result<String> {
+    let id = match (id, found) {
+        (Some(id), _) => id,
+        (None, [only]) => only.clone(),
+        (None, []) => bail!("nothing is enrolled; run wada enroll first"),
+        (None, _) => bail!("more than one enrollment ({}); name one", found.join(", ")),
+    };
+    ensure!(found.contains(&id), "no enrollment {id}");
+    Ok(id)
+}
+
+fn find_vmrun() -> Result<PathBuf> {
+    // CI has no VMware: scripts/test-windows-disk-access.ps1 runs a debug
+    // build with a stand-in. Release builds never read this.
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("WADA_TEST_VMRUN") {
+        return Ok(PathBuf::from(path));
+    }
+    let mut dirs = Vec::new();
+    let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+    for key in [
+        r"SOFTWARE\WOW6432Node\VMware, Inc.\VMware Workstation",
+        r"SOFTWARE\VMware, Inc.\VMware Workstation",
+    ] {
+        if let Ok(path) = hklm
+            .open_subkey(key)
+            .and_then(|k| k.get_value::<String, _>("InstallPath"))
+        {
+            dirs.push(PathBuf::from(path));
+        }
+    }
+    for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+        if let Some(base) = std::env::var_os(var) {
+            dirs.push(PathBuf::from(base).join(r"VMware\VMware Workstation"));
+        }
+    }
+    dirs.into_iter()
+        .map(|d| d.join("vmrun.exe"))
+        .find(|p| p.is_file())
+        .context("VMware Workstation is not installed (no vmrun.exe found)")
+}
+
+fn vmrun(exe: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new(exe).args(["-T", "ws"]).args(args).output()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    ensure!(
+        out.status.success(),
+        "vmrun {} failed: {}{}",
+        args[0],
+        text.trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(text)
+}
+
+/// Ctrl+C would end Wada before it checks the partition table after the VM
+/// stops; ignore it and say how to end the session instead. VMware holds
+/// the volume locks, so even closing the window leaves the disk guarded.
+fn ignore_ctrl_c() {
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
+    };
+    use windows_sys::core::BOOL;
+    unsafe extern "system" fn handler(ctrl: u32) -> BOOL {
+        if ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT {
+            eprintln!("\nShut Linux down from inside the VM to end the session.");
+            1
+        } else {
+            0
+        }
+    }
+    // SAFETY: `handler` is a valid handler for the life of the process.
+    unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+}
+
+/// Writes one of Wada's files into the VM folder. The user may add files
+/// there, so the file is written in a staging folder only administrators
+/// can write, given [`FILE_SDDL`], and only then moved in: no handle the
+/// user opened can outlive the change of ACL.
+fn write_checked(path: &Path, bytes: &[u8]) -> Result<()> {
+    let staging = root().join("staging");
+    protect(&staging)?;
+    let staged = staging.join(path.file_name().context("no file name")?);
+    if fs::symlink_metadata(&staged).is_ok() {
+        fs::remove_file(&staged)?;
+    }
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    secure(&staged, FILE_SDDL, false)?;
+    fs::rename(&staged, path).with_context(|| format!("moving {} into place", path.display()))?;
+    secure(path, FILE_SDDL, false)?;
+    ensure!(
+        fs::read(path)? == bytes,
+        "{} did not read back as written",
+        path.display()
+    );
+    Ok(())
+}
+
+pub fn start(id: Option<String>) -> Result<()> {
+    protect_tree()?;
+    let (id, e) = load(id)?;
+    let settings = e.settings()?;
+    let vmx = vmware::vmx(&settings)?;
+    let exe = find_vmrun()?;
+    let identity = e.identity();
+    let (disk, locks) = win::check_disk(&identity, &e.partitions)?;
+    let (head, tail) = win::read_metadata(&disk)?;
+    let plan = vmdk::plan(&disk.table, disk.geometry, &e.partitions, head, tail)?;
+    describe(&disk, &e.partitions, &plan, &locks);
+    let offline = offline_volumes(&locks)?;
+    for v in &offline {
+        println!(
+            "Windows has {v} offline: VMware could read it but not write to it. Wada brings it \
+             back online before starting, which changes nothing on the disk."
+        );
+    }
+    println!(
+        "Memory: {} MiB, CPUs: {}, network: {}",
+        e.memory_mib,
+        e.cpus,
+        network_text(&e.network)
+    );
+    confirm("Start Linux in VMware? [y/N]")?;
+
+    ignore_ctrl_c();
+    // VMware locks and dismounts the exposed partitions' volumes itself
+    // when it opens the disk, and fails if anyone else holds them: Wada
+    // checks again and leaves the locking to it.
+    let (again, _) = win::check_disk(&identity, &e.partitions)?;
+    ensure!(
+        again == disk,
+        "the disk changed after the plan was shown; nothing was started"
+    );
+    let (head, tail) = win::read_metadata(&disk)?;
+    ensure!(
+        head == plan.head() && tail == plan.tail(),
+        "the disk's partition table changed after the plan was shown; nothing was started"
+    );
+    for v in offline_volumes(&locks)? {
+        win::bring_online(&v)?;
+        ensure!(
+            !win::volume_offline(&v)?,
+            "Windows keeps {v} offline; nothing was started"
+        );
+        println!("Brought {v} back online.");
+    }
+    let dir = vm_dir(&id);
+    protect_vm(&dir)?;
+    for entry in fs::read_dir(&dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        ensure!(
+            !vmware::leftover_state(&name),
+            "{} holds {name}, a suspended or snapshotted VM's state; Wada will not resume it. \
+             Remove the enrollment and enroll again.",
+            dir.display()
+        );
+    }
+    let names = Names {
+        drive: disk.number,
+        head: vmware::HEAD,
+        tail: vmware::TAIL,
+    };
+    let descriptor = plan.descriptor(&names)?;
+    vmdk::verify(&descriptor, &plan, &names)?;
+    write_checked(&dir.join(vmware::HEAD), plan.head())?;
+    write_checked(&dir.join(vmware::TAIL), plan.tail())?;
+    write_checked(&dir.join(vmware::DESCRIPTOR), descriptor.as_bytes())?;
+    write_checked(&dir.join(vmware::VMX), vmx.as_bytes())?;
+    vmdk::verify(
+        &fs::read_to_string(dir.join(vmware::DESCRIPTOR))?,
+        &plan,
+        &names,
+    )?;
+
+    let vmx_path = dir.join(vmware::VMX);
+    let vmx_text = vmx_path
+        .to_str()
+        .context("the VM folder's path is not Unicode")?;
+    vmrun(&exe, &["start", vmx_text, "gui"])?;
+    println!(
+        "Linux is running in VMware. Keep this window open, and shut Linux down from \
+         inside to end the session."
+    );
+    let mut failures = 0;
+    loop {
+        thread::sleep(Duration::from_secs(3));
+        match vmrun(&exe, &["list"]) {
+            Ok(list) if !vmware::is_running(&list, vmx_text) => break,
+            Ok(_) => failures = 0,
+            // Not knowing is not the same as stopped: keep waiting.
+            Err(err) => {
+                failures += 1;
+                if failures == 3 {
+                    eprintln!("warning: cannot ask VMware whether the VM runs: {err:#}");
+                }
+            }
+        }
+    }
+    let same = win::unchanged(&disk)?;
+    ensure!(
+        same,
+        "the disk's partition table changed during the session; check it before you boot \
+         either system"
+    );
+    println!("The VM has stopped. Windows may mount the Linux partitions' volumes again.");
+    for v in offline_volumes(&locks)? {
+        eprintln!(
+            "warning: Windows took {v} offline during the session; the next wada start brings it \
+             back online"
+        );
+    }
+    Ok(())
+}
+
+/// The volumes VMware will lock that Windows has offline.
+fn offline_volumes(volumes: &[String]) -> Result<Vec<String>> {
+    let mut offline = Vec::new();
+    for v in volumes {
+        if win::volume_offline(v)? {
+            offline.push(v.clone());
+        }
+    }
+    Ok(offline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_sizes_stay_in_range() {
+        assert_eq!(default_memory(None), 4096);
+        assert_eq!(default_memory(Some(16 * 1024)), 8192);
+        assert_eq!(default_memory(Some(64 * 1024)), 16384);
+        assert_eq!(default_memory(Some(3 * 1024)), 2048);
+        assert_eq!(default_memory(Some(10_003)), 4608);
+        assert_eq!(default_memory(Some(8183)), 3584);
+        assert!((1..=8).contains(&default_cpus()));
+    }
+
+    #[test]
+    fn starts_the_only_enrollment_or_the_one_named() {
+        let one = vec!["e1353b85".to_owned()];
+        assert_eq!(choose(None, &one).unwrap(), "e1353b85");
+        assert_eq!(choose(Some("e1353b85".into()), &one).unwrap(), "e1353b85");
+        assert!(choose(Some("00000000".into()), &one).is_err());
+        assert!(choose(None, &[]).is_err());
+        let two = vec!["e1353b85".to_owned(), "087a7bf0".to_owned()];
+        assert!(choose(None, &two).is_err());
+        assert_eq!(choose(Some("087a7bf0".into()), &two).unwrap(), "087a7bf0");
+    }
+
+    #[test]
+    fn enrollment_round_trips() {
+        let e = Enrollment {
+            disk_guid: types::LINUX_HOME,
+            bytes: 2_000_398_934_016,
+            serial: Some("WD-X".into()),
+            partitions: vec![types::EFI_SYSTEM],
+            memory_mib: 8192,
+            cpus: 4,
+            network: "internet".into(),
+        };
+        let text = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<Enrollment>(&text).unwrap(), e);
+        assert_eq!(e.settings().unwrap().network, Network::Nat);
+    }
+}

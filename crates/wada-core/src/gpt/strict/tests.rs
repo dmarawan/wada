@@ -60,6 +60,24 @@ fn requires_pmbr_and_every_checksum_but_diagnostics_can_read_a_lone_primary() {
 }
 
 #[test]
+fn accepts_the_protective_mbr_windows_writes() {
+    // Sector 0 of a disk that Windows' diskpart converted to GPT: a disk
+    // signature at 440 and a record sized 0xFFFFFFFF on a small disk.
+    let mut bytes = disk();
+    bytes[440..446].copy_from_slice(&[0xcb, 0xcb, 0x64, 0x04, 0, 0]);
+    bytes[446..462].copy_from_slice(&[
+        0x00, 0x00, 0x02, 0x00, 0xee, 0xfe, 0x3f, 0x81, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+    ]);
+    assert_eq!(read_image(&bytes).unwrap().partitions.len(), 2);
+    // Any other size, or a second record, is still refused.
+    bytes[458..462].copy_from_slice(&0xffff_fffeu32.to_le_bytes());
+    assert!(read_image(&bytes).is_err());
+    bytes[458..462].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[462 + 4] = 0x83;
+    assert!(read_image(&bytes).is_err());
+}
+
+#[test]
 fn rejects_inconsistent_or_dangerous_headers_even_with_valid_crc() {
     for (at, field, value) in [
         (512, 24, 2u64),
@@ -97,9 +115,7 @@ fn rejects_overlaps_bad_ids_and_unaligned_or_out_of_range_entries_in_both_copies
         (16, 0xab),
         (32, 32),
         (32, 72),
-        (32, 81),
         (32, 160),
-        (40, 158),
         (40, u64::MAX),
         (48, 8),
         (56, 0xd800),
@@ -113,6 +129,39 @@ fn rejects_overlaps_bad_ids_and_unaligned_or_out_of_range_entries_in_both_copies
             rehash(&mut bytes[header..]);
         }
         assert!(read_image(&bytes).is_err(), "field {field} value {value}");
+    }
+}
+
+/// A partition may end or start inside a physical sector whose rest is free
+/// (such as an ESP one 512-byte sector past 2 GiB), never one that holds
+/// another partition or GPT metadata.
+#[test]
+fn physical_sectors_are_never_shared() {
+    let image = |a: (u64, u64), b: (u64, u64)| {
+        let bytes = DiskImage::new(GEOMETRY.bytes as usize, 512)
+            .partition(Part::new(types::EFI_SYSTEM, a.0, a.1, "esp"))
+            .partition(Part::new(types::LINUX_FILESYSTEM, b.0, b.1, "host"))
+            .build();
+        read_image(&bytes)
+    };
+    for ok in [
+        ((40, 82), (88, 159)),
+        ((40, 79), (81, 159)),
+        ((40, 79), (80, 158)),
+        ((40, 79), (80, 215)),
+    ] {
+        image(ok.0, ok.1).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+    }
+    for shared in [
+        // With the other partition.
+        ((40, 82), (83, 159)),
+        ((40, 87), (85, 159)),
+        // With the primary entry array (LBAs 2 to 33) or the backup one.
+        ((34, 79), (80, 159)),
+        ((35, 79), (80, 159)),
+        ((40, 79), (80, 217)),
+    ] {
+        assert!(image(shared.0, shared.1).is_err(), "{shared:?}");
     }
 }
 

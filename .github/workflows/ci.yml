@@ -301,6 +301,36 @@ jobs:
           Get-DiskImage -ImagePath (Join-Path $env:WADA_BCD_WORK 'gpt.vhdx') -ErrorAction SilentlyContinue | Format-List Attached
           exit 0
 
+  # T48: what Windows enforces on a disk shared with a Linux guest, on a
+  # throwaway VHDX: raw writes into mounted NTFS volumes refused, Linux
+  # partitions writable, the ESP lockable. Never touches a real disk.
+  windows-disk-access:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Wada and its admission test before attaching the VHDX
+        run: |
+          cargo test --locked -p wada-core --lib --no-run
+          cargo build --locked -p wada-cli
+      - name: Probe raw access to a VHDX laid out like a shared data disk
+        shell: pwsh
+        run: ./scripts/test-windows-disk-access.ps1
+      - name: Probe which ESP volume states let another process write it (informational)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: ./scripts/probe-esp-write-states.ps1
+      - name: Build wada.exe for a first run with VMware
+        run: |
+          cargo build --release --locked -p wada-cli
+          New-Item -ItemType Directory wada-windows | Out-Null
+          Copy-Item target/release/wada.exe, scripts/try-vmware-on-vhdx.ps1 wada-windows/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wada-windows
+          path: wada-windows/
+
   windows-prepare:
     runs-on: windows-latest
     steps:

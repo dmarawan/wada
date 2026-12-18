@@ -24,6 +24,10 @@ pub mod windows_virt;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod sector_reader;
 #[cfg_attr(not(windows), allow(dead_code))]
+pub mod vmware;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod windows_admit;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod windows_data;
 
 pub fn current_os() -> HostOs {

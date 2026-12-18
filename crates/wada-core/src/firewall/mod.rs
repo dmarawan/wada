@@ -20,6 +20,7 @@ pub mod planner;
 pub mod prepared;
 #[cfg(target_os = "linux")]
 pub mod private;
+pub mod vmdk;
 
 /// Kernel device number. No paths or free-form target strings enter a table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
