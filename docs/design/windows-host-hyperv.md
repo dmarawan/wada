@@ -147,10 +147,11 @@ kernel directly.
 
 ## Display
 
-The baseline is the VM window (`vmconnect`) on `hyperv_drm`. The candidate
-is game streaming: Sunshine in the guest encoding with VA-API on Mesa's
-`d3d12` driver (the GPU's encoder through Direct3D 12) and Moonlight on the
-host. Both get measured on the spike's VM before either is built in.
+VMConnect on `hyperv_drm` handles boot, unlock and recovery. The
+[Wada display proposal](wada-display.md) gives Hyprland a virtual output
+rendered on GPU-P and presents it in a Windows window over a separate
+Hyper-V socket. Sunshine and Moonlight remain a comparison for streaming.
+See the [GPU-P research](hyperv-gpu-p.md) for the current evidence.
 
 ## Host control
 
