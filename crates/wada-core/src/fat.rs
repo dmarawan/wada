@@ -28,6 +28,20 @@ pub enum FatError {
     Invalid(&'static str),
     #[error("not found in the FAT volume: {0}")]
     NotFound(String),
+    #[error(
+        "not a valid FAT32 volume: its boot sector says {fs} bytes, but the volume is {volume} bytes"
+    )]
+    Size { fs: u64, volume: u64 },
+}
+
+/// How a filesystem's size must match the bytes it is opened on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// Exactly: a private volume Wada copies or writes.
+    Exact,
+    /// No larger: a partition that is only read. Formatting tools may leave
+    /// unused sectors at a partition's end, and Linux mounts such a volume.
+    Within,
 }
 
 /// The boot sector's geometry, checked against the volume's real length.
@@ -80,6 +94,15 @@ pub fn volume_id(boot: &[u8]) -> Option<u32> {
 
 /// Checks a FAT32 boot sector against a volume of exactly `volume_bytes`.
 pub fn parse_boot_sector(boot: &[u8], volume_bytes: u64) -> Result<Geometry, FatError> {
+    parse_boot_sector_fit(boot, volume_bytes, Fit::Exact)
+}
+
+/// Checks a FAT32 boot sector against `volume_bytes`, as `fit` requires.
+pub fn parse_boot_sector_fit(
+    boot: &[u8],
+    volume_bytes: u64,
+    fit: Fit,
+) -> Result<Geometry, FatError> {
     use FatError::Invalid;
     if boot.len() < 512 {
         return Err(Invalid("boot sector too short"));
@@ -124,8 +147,16 @@ pub fn parse_boot_sector(boot: &[u8], volume_bytes: u64) -> Result<Geometry, Fat
     if boot[66] != 0x29 {
         return Err(Invalid("no volume ID"));
     }
-    if total_sectors.checked_mul(bytes_per_sector) != Some(volume_bytes) {
-        return Err(Invalid("the boot sector's size differs from the volume's"));
+    let fs = total_sectors.saturating_mul(bytes_per_sector);
+    let fits = match fit {
+        Fit::Exact => fs == volume_bytes,
+        Fit::Within => fs <= volume_bytes,
+    };
+    if !fits {
+        return Err(FatError::Size {
+            fs,
+            volume: volume_bytes,
+        });
     }
     let data_start = reserved_sectors + fats * fat_sectors;
     if fat_sectors == 0 || data_start >= total_sectors {
@@ -180,9 +211,14 @@ pub struct Fat32<R> {
 
 impl<R: Read + Seek> Fat32<R> {
     /// Opens a volume of exactly `volume_bytes`. Every FAT copy must be equal.
-    pub fn open(mut reader: R, volume_bytes: u64) -> Result<Self, FatError> {
+    pub fn open(reader: R, volume_bytes: u64) -> Result<Self, FatError> {
+        Self::open_fit(reader, volume_bytes, Fit::Exact)
+    }
+
+    /// Opens a volume of `volume_bytes`, as `fit` requires.
+    pub fn open_fit(mut reader: R, volume_bytes: u64, fit: Fit) -> Result<Self, FatError> {
         let boot = read_at(&mut reader, 0, 512)?;
-        let geometry = parse_boot_sector(&boot, volume_bytes)?;
+        let geometry = parse_boot_sector_fit(&boot, volume_bytes, fit)?;
         let fat_bytes = (geometry.clusters + 2) * 4;
         let fat_at = geometry.reserved_sectors * geometry.bytes_per_sector;
         let first = read_at(&mut reader, fat_at, fat_bytes as usize)?;
