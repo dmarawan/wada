@@ -15,8 +15,12 @@ pub(super) enum Kind {
     Configured,
     Visibility,
     Refresh,
-    // 9..=13 are reserved for Focus, Key, Pointer, Button and Wheel.
-    Close = 14,
+    Focus,
+    Key,
+    Pointer,
+    Button,
+    Wheel,
+    Close,
 }
 
 impl Message {
@@ -30,6 +34,11 @@ impl Message {
             Self::Configured(_) => Kind::Configured,
             Self::Visibility(_) => Kind::Visibility,
             Self::Refresh(_) => Kind::Refresh,
+            Self::Focus(_) => Kind::Focus,
+            Self::Key { .. } => Kind::Key,
+            Self::Pointer { .. } => Kind::Pointer,
+            Self::Button { .. } => Kind::Button,
+            Self::Wheel { .. } => Kind::Wheel,
             Self::Close => Kind::Close,
         }
     }
@@ -55,7 +64,11 @@ pub(super) fn header(src: &mut impl Read) -> Result<(Kind, usize, u64)> {
         6 => Kind::Configured,
         7 => Kind::Visibility,
         8 => Kind::Refresh,
-        9..=13 => return Err(Invalid("input disabled")),
+        9 => Kind::Focus,
+        10 => Kind::Key,
+        11 => Kind::Pointer,
+        12 => Kind::Button,
+        13 => Kind::Wheel,
         14 => Kind::Close,
         _ => return Err(Invalid("type")),
     };
@@ -64,7 +77,10 @@ pub(super) fn header(src: &mut impl Read) -> Result<(Kind, usize, u64)> {
         Kind::Frame => (40..=MAX_FRAME).contains(&len),
         Kind::Hello | Kind::Ready | Kind::Resize | Kind::Configured => len == 12,
         Kind::Ack | Kind::Refresh => len == 8,
-        Kind::Visibility => len == 1,
+        Kind::Visibility | Kind::Focus => len == 1,
+        Kind::Key | Kind::Button => len == 3,
+        Kind::Pointer => len == 8,
+        Kind::Wheel => len == 5,
         Kind::Close => len == 0,
     };
     if !valid {
@@ -86,16 +102,39 @@ pub(super) fn read(
             hz: u32::from_le_bytes(take(r)?),
         })
     };
+    let flag = |r: &mut _, what| -> Result<bool> {
+        match take(r)? {
+            [0] => Ok(false),
+            [1] => Ok(true),
+            _ => Err(Invalid(what)),
+        }
+    };
+    let press = |r: &mut _| -> Result<(u16, bool)> {
+        Ok((u16::from_le_bytes(take(r)?), flag(r, "pressed")?))
+    };
     Ok(match kind {
         Kind::Hello => Message::Hello(mode(src)?),
         Kind::Ready => Message::Ready(mode(src)?),
         Kind::Resize => Message::Resize(mode(src)?),
         Kind::Configured => Message::Configured(mode(src)?),
-        Kind::Visibility => Message::Visibility(match take(src)? {
-            [0] => false,
-            [1] => true,
-            _ => return Err(Invalid("visibility")),
-        }),
+        Kind::Visibility => Message::Visibility(flag(src, "visibility")?),
+        Kind::Focus => Message::Focus(flag(src, "focus")?),
+        Kind::Key => {
+            let (code, pressed) = press(src)?;
+            Message::Key { code, pressed }
+        }
+        Kind::Button => {
+            let (code, pressed) = press(src)?;
+            Message::Button { code, pressed }
+        }
+        Kind::Pointer => Message::Pointer {
+            x: u32::from_le_bytes(take(src)?),
+            y: u32::from_le_bytes(take(src)?),
+        },
+        Kind::Wheel => Message::Wheel {
+            horizontal: flag(src, "wheel axis")?,
+            value: i32::from_le_bytes(take(src)?),
+        },
         Kind::Ack => Message::Ack(u64::from_le_bytes(take(src)?)),
         Kind::Refresh => Message::Refresh(u64::from_le_bytes(take(src)?)),
         Kind::Close => Message::Close,
@@ -145,7 +184,19 @@ pub(super) fn write(dst: &mut impl Write, msg: &Message, generation: u64) -> Res
             }
         }
         Message::Ack(n) | Message::Refresh(n) => buf.extend(n.to_le_bytes()),
-        Message::Visibility(v) => buf.push(u8::from(*v)),
+        Message::Visibility(v) | Message::Focus(v) => buf.push(u8::from(*v)),
+        Message::Key { code, pressed } | Message::Button { code, pressed } => {
+            buf.extend(code.to_le_bytes());
+            buf.push(u8::from(*pressed));
+        }
+        Message::Pointer { x, y } => {
+            buf.extend(x.to_le_bytes());
+            buf.extend(y.to_le_bytes());
+        }
+        Message::Wheel { horizontal, value } => {
+            buf.push(u8::from(*horizontal));
+            buf.extend(value.to_le_bytes());
+        }
         Message::Close => (),
         Message::Frame(f) => {
             buf.extend(f.sequence.to_le_bytes());

@@ -11,6 +11,12 @@ mod wire;
 pub const PORT: u32 = 0x5741_4441;
 pub const MAX_RECTS: usize = 64;
 pub const MAX_FRAME: usize = 20 + MAX_RECTS * 16 + 1920 * 1080 * 4;
+/// evdev key codes a keyboard can send. Buttons have their own range.
+pub const KEYS: std::ops::RangeInclusive<u16> = 1..=0xff;
+/// BTN_LEFT through BTN_TASK.
+pub const BUTTONS: std::ops::RangeInclusive<u16> = 0x110..=0x117;
+/// One wheel notch is 120, as on Windows. Allow fast spins, not floods.
+pub const MAX_WHEEL: i32 = 120 * 100;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -59,7 +65,7 @@ pub struct Rect {
     pub height: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub sequence: u64,
     pub base: u64,
@@ -67,7 +73,7 @@ pub struct Frame {
     pub pixels: Vec<u8>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
     Hello(Mode),
     Ready(Mode),
@@ -77,6 +83,11 @@ pub enum Message {
     Configured(Mode),
     Visibility(bool),
     Refresh(u64),
+    Focus(bool),
+    Key { code: u16, pressed: bool },
+    Pointer { x: u32, y: u32 },
+    Button { code: u16, pressed: bool },
+    Wheel { horizontal: bool, value: i32 },
     Close,
 }
 
@@ -87,7 +98,8 @@ pub enum Side {
 }
 
 /// There is exactly one output, one pending resize and one unit of credit.
-/// Controls that affect an outstanding frame precede its Ack/Refresh.
+/// A Resize can cross one frame the guest sent before reading it. Hiding
+/// only happens while a frame is outstanding, so it never crosses one.
 #[derive(Debug, Clone)]
 pub struct Session {
     side: Side,
@@ -99,6 +111,14 @@ pub struct Session {
     full: bool,
     visible: bool,
     closed: bool,
+    // The viewer has shown a frame of this generation, so pointer
+    // coordinates and the guest agree on the output size.
+    shown: bool,
+    // The viewer sent a Resize while the guest held credit.
+    crossing: bool,
+    focused: bool,
+    keys: [u64; 4],
+    buttons: u8,
 }
 
 impl Session {
@@ -113,6 +133,11 @@ impl Session {
             full: true,
             visible: true,
             closed: false,
+            shown: false,
+            crossing: false,
+            focused: false,
+            keys: [0; 4],
+            buttons: 0,
         }
     }
 
@@ -120,14 +145,44 @@ impl Session {
         self.mode
     }
 
+    /// A frame is waiting for its Ack or Refresh.
+    pub fn outstanding(&self) -> bool {
+        self.outstanding
+    }
+
+    /// The size the guest should confirm with Configured once its last
+    /// frame is retired.
+    pub fn pending(&self) -> Option<Mode> {
+        self.mode.and(self.requested)
+    }
+
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Keys and buttons that are down. The guest releases these whenever
+    /// focus ends, including the implicit ends on Resize, hiding and Close.
+    pub fn held(&self) -> Vec<u16> {
+        let keys = KEYS.filter(|&c| self.keys[c as usize / 64] >> (c % 64) & 1 == 1);
+        let buttons = BUTTONS.filter(|&c| self.buttons >> (c - BUTTONS.start()) & 1 == 1);
+        keys.chain(buttons).collect()
+    }
+
+    /// Whether `send` would accept this message now. The viewer drops
+    /// input that arrives while it may not be sent, such as a key-up for a
+    /// key that was released when focus ended.
+    pub fn allows(&self, msg: &Message) -> bool {
+        self.generation_for(msg.kind(), self.side)
+            .and_then(|g| self.clone().apply(msg, g))
+            .is_ok()
+    }
+
     /// Sequence and required base for the next capture, if credit is available.
     pub fn credit(&self) -> Option<(u64, u64)> {
-        if self.closed
-            || self.outstanding
-            || !self.visible
-            || self.requested.is_some()
-            || self.mode.is_none()
-        {
+        // The guest stops at a Resize it has read. The viewer must still
+        // take the one frame that may already be on the way.
+        let resizing = self.requested.is_some() && !(self.side == Side::Viewer && self.crossing);
+        if self.closed || self.outstanding || !self.visible || resizing || self.mode.is_none() {
             return None;
         }
         Some((
@@ -173,7 +228,11 @@ impl Session {
             Refresh => viewer && self.outstanding,
             Resize => viewer && running && self.requested.is_none() && self.visible,
             Configured => !viewer && running && self.requested.is_some() && !self.outstanding,
-            Visibility => viewer && running && !(!self.visible && self.outstanding),
+            // Hide only while the guest has no credit, and show again only
+            // after the hidden frame was retired.
+            Visibility => viewer && running && self.visible == self.outstanding,
+            Focus => viewer && running && self.visible && self.requested.is_none() && self.shown,
+            Key | Pointer | Button | Wheel => viewer && self.focused,
             Close => true,
         };
         if self.closed || !allowed {
@@ -193,6 +252,8 @@ impl Session {
             Message::Hello(mode) | Message::Resize(mode) => {
                 mode.validate()?;
                 self.requested = Some(*mode);
+                self.crossing = matches!(msg, Message::Resize(_)) && !self.outstanding;
+                self.release();
             }
             Message::Ready(mode) | Message::Configured(mode) => {
                 if self.requested != Some(*mode) {
@@ -202,6 +263,7 @@ impl Session {
                 self.generation = generation;
                 self.last = 0;
                 self.full = true;
+                self.shown = false;
             }
             Message::Frame(f) => {
                 self.check_layout(f.sequence, f.base, &f.rects, f.pixels.len())?;
@@ -210,6 +272,7 @@ impl Session {
                 }
                 self.last = f.sequence;
                 self.outstanding = true;
+                self.crossing = false;
             }
             Message::Ack(seq) | Message::Refresh(seq) => {
                 if *seq != self.last {
@@ -217,6 +280,7 @@ impl Session {
                 }
                 self.outstanding = false;
                 self.full = matches!(msg, Message::Refresh(_));
+                self.shown |= matches!(msg, Message::Ack(_));
             }
             Message::Visibility(visible) => {
                 if *visible == self.visible {
@@ -224,10 +288,53 @@ impl Session {
                 }
                 self.visible = *visible;
                 self.full = true;
+                self.release();
             }
-            Message::Close => self.closed = true,
+            Message::Focus(focused) => {
+                if *focused == self.focused {
+                    return Err(Invalid("duplicate focus"));
+                }
+                self.release();
+                self.focused = *focused;
+            }
+            Message::Key { code, pressed } => {
+                if !KEYS.contains(code) {
+                    return Err(Invalid("key code"));
+                }
+                let word = &mut self.keys[*code as usize / 64];
+                toggle(word, 1 << (code % 64), *pressed)?;
+            }
+            Message::Button { code, pressed } => {
+                if !BUTTONS.contains(code) {
+                    return Err(Invalid("button code"));
+                }
+                let mut bits = u64::from(self.buttons);
+                toggle(&mut bits, 1 << (code - BUTTONS.start()), *pressed)?;
+                self.buttons = bits as u8;
+            }
+            Message::Pointer { x, y } => {
+                let mode = self.mode.ok_or(Invalid("no mode"))?;
+                if *x >= mode.width || *y >= mode.height {
+                    return Err(Invalid("pointer position"));
+                }
+            }
+            Message::Wheel { value, .. } => {
+                if *value == 0 || value.unsigned_abs() > MAX_WHEEL as u32 {
+                    return Err(Invalid("wheel value"));
+                }
+            }
+            Message::Close => {
+                self.closed = true;
+                self.release();
+            }
         }
         Ok(())
+    }
+
+    fn release(&mut self) {
+        self.focused = false;
+        self.keys = [0; 4];
+        self.buttons = 0;
     }
 
     fn check_layout(&self, seq: u64, base: u64, rects: &[Rect], bytes: usize) -> Result<()> {
@@ -270,4 +377,14 @@ impl Session {
         }
         Ok(())
     }
+}
+
+// A press must find the key up and a release must find it down. Windows
+// auto-repeat and lost releases are the viewer's to filter.
+fn toggle(word: &mut u64, bit: u64, pressed: bool) -> Result<()> {
+    if (*word & bit != 0) == pressed {
+        return Err(Invalid(if pressed { "already down" } else { "not down" }));
+    }
+    *word ^= bit;
+    Ok(())
 }

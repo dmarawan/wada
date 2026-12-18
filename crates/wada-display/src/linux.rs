@@ -51,32 +51,51 @@ fn connect() -> io::Result<File> {
     }
 }
 
-// A hidden output can wait indefinitely for Visibility(true). Leave the
+// Idle and hidden outputs can wait for the viewer indefinitely. Leave the
 // normal five-second socket timeout in place for a partial message.
-pub fn wait_for_resume(stream: &impl AsFd) -> io::Result<()> {
+pub fn readable(stream: &impl AsFd, timeout_ms: i32) -> io::Result<bool> {
     let mut entry = libc::pollfd {
         fd: stream.as_fd().as_raw_fd(),
         events: libc::POLLIN,
         revents: 0,
     };
     // SAFETY: One live borrowed descriptor and one writable poll entry.
-    if unsafe { libc::poll(&mut entry, 1, -1) } < 0 {
-        return Err(io::Error::last_os_error());
+    match unsafe { libc::poll(&mut entry, 1, timeout_ms) } {
+        n if n < 0 => Err(io::Error::last_os_error()),
+        n => Ok(n > 0),
     }
-    Ok(())
 }
 
-fn clock() -> impl FnMut(Mode) -> u64 {
+// With pauses the square stops for a second every five, so an idle guest
+// still answers Resize and input.
+fn clock(pauses: bool) -> impl FnMut(Mode) -> Option<u64> {
     let mut next = Instant::now();
     let mut tick = 0;
+    let mut periods = 0u64;
     move |m| {
         let period = Duration::from_secs_f64(1.0 / m.hz as f64);
         next += period;
         thread::sleep(next.saturating_duration_since(Instant::now()));
         let missed = next.elapsed().as_nanos() / period.as_nanos();
         next += period.mul_f64(missed as f64);
+        periods += 1 + missed as u64;
+        if pauses && periods % (5 * m.hz as u64) < m.hz as u64 {
+            return None;
+        }
         tick += 1 + missed as u64;
-        tick
+        Some(tick)
+    }
+}
+
+fn log(input: grid::Input) {
+    if !input.released.is_empty() {
+        eprintln!("released {:?}", input.released);
+    }
+    if !matches!(
+        input.message,
+        Message::Ack(_) | Message::Refresh(_) | Message::Resize(_) | Message::Visibility(_)
+    ) {
+        eprintln!("{:?}", input.message);
     }
 }
 
@@ -84,7 +103,7 @@ fn clock() -> impl FnMut(Mode) -> u64 {
 // reconstruction and receipts. This does not measure Hyper-V or D3D.
 fn bench(mode: Mode) -> Result<()> {
     let (mut rx, tx) = UnixStream::pair()?;
-    let worker = thread::spawn(move || grid::serve(tx, clock()));
+    let worker = thread::spawn(move || grid::serve(tx, clock(false), |_| ()));
     let mut v = Session::new(Side::Viewer);
     v.send(&mut rx, &Message::Hello(mode))?;
     let mut image = vec![0; (mode.width * mode.height * 4) as usize];
@@ -120,7 +139,8 @@ pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("send") => grid::serve(
             connect().context("connecting to host CID 2 on the Wada display port")?,
-            clock(),
+            clock(std::env::args().nth(2).as_deref() == Some("pauses")),
+            log,
         ),
         Some("bench") => {
             println!("AF_UNIX local stream with CPU receiver, paced at 60 Hz");
@@ -133,6 +153,6 @@ pub fn run() -> Result<()> {
             }
             Ok(())
         }
-        _ => bail!("usage: wada-display send | bench"),
+        _ => bail!("usage: wada-display send [pauses] | bench"),
     }
 }

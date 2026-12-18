@@ -70,9 +70,19 @@ fn capture(grid: &[u8], m: Mode, area: Rect, tick: u64) -> Vec<u8> {
     pixels
 }
 
+/// Input the guest has read, with the keys and buttons it released. A
+/// focus change, Resize, hiding or Close releases everything that was down.
+pub struct Input<'a> {
+    pub message: &'a Message,
+    pub released: &'a [u16],
+}
+
+/// `tick` paces the scene and returns `None` while nothing changed. The
+/// guest keeps reading controls and input while it is idle.
 pub fn serve(
     mut stream: impl Read + Write + std::os::fd::AsFd,
-    mut tick: impl FnMut(Mode) -> u64,
+    mut tick: impl FnMut(Mode) -> Option<u64>,
+    mut input: impl FnMut(Input),
 ) -> Result<()> {
     let mut session = Session::new(Side::Guest);
     let Message::Hello(mut mode) = session.receive(&mut stream)? else {
@@ -83,53 +93,82 @@ pub fn serve(
     let mut last_tick = 0;
     let mut start = Instant::now();
     let mut bytes = 0;
-    let mut pending = None;
     loop {
-        let (sequence, base) = session
-            .credit()
-            .ok_or_else(|| anyhow::anyhow!("missing frame credit"))?;
-        let now = tick(mode);
-        let full = base == 0 || sequence <= PHASE;
-        let area = if full {
-            mode.screen()
-        } else {
-            damage(mode, last_tick, now)
-        };
-        last_tick = now;
-        let pixels = capture(&grid, mode, area, now);
-        if sequence <= 2 * PHASE {
-            bytes += pixels.len();
-        }
-        session.send(
-            &mut stream,
-            &Message::Frame(Frame {
-                sequence,
-                base: if full { 0 } else { base },
-                rects: vec![area],
-                pixels,
-            }),
-        )?;
-        let mut visible = true;
-        let mut retired = false;
-        while !retired || !visible {
-            if retired && !visible {
-                crate::linux::wait_for_resume(&stream)?;
-            }
-            match session.receive(&mut stream)? {
-                Message::Close => return Ok(()),
-                Message::Visibility(v) => visible = v,
-                Message::Resize(m) => pending = Some(m),
-                Message::Ack(_) | Message::Refresh(_) => retired = true,
-                _ => bail!("unexpected display control"),
-            }
-        }
-        crate::report(mode, sequence, &mut bytes, &mut start);
-        if let Some(m) = pending.take() {
+        if let Some(m) = session.pending().filter(|_| !session.outstanding()) {
             session.send(&mut stream, &Message::Configured(m))?;
             mode = m;
             grid = background(m);
             start = Instant::now();
             bytes = 0;
+        }
+        let ready = match session.credit() {
+            // A new size, a Refresh or showing again needs a full image
+            // even if the scene has not moved.
+            Some((sequence, base)) => match tick(mode) {
+                Some(now) => Some((sequence, base, now)),
+                None if base == 0 => Some((sequence, base, last_tick)),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some((sequence, base, now)) = ready {
+            let full = base == 0 || sequence <= PHASE;
+            let area = if full {
+                mode.screen()
+            } else {
+                damage(mode, last_tick, now)
+            };
+            last_tick = now;
+            let pixels = capture(&grid, mode, area, now);
+            if sequence <= 2 * PHASE {
+                bytes += pixels.len();
+            }
+            session.send(
+                &mut stream,
+                &Message::Frame(Frame {
+                    sequence,
+                    base: if full { 0 } else { base },
+                    rects: vec![area],
+                    pixels,
+                }),
+            )?;
+            crate::report(mode, sequence, &mut bytes, &mut start);
+            continue;
+        }
+        // Idle with credit: only read what is already there. Hidden: wait
+        // for the viewer as long as it takes. Otherwise a receipt is due.
+        if session.credit().is_some() {
+            if !crate::linux::readable(&stream, 0)? {
+                continue;
+            }
+        } else if !session.outstanding() && session.pending().is_none() {
+            crate::linux::readable(&stream, -1)?;
+        }
+        let held = session.held();
+        let message = session.receive(&mut stream)?;
+        let released: Vec<u16> = held
+            .into_iter()
+            .filter(|c| !session.held().contains(c))
+            .collect();
+        match message {
+            Message::Close => return Ok(()),
+            Message::Focus(_)
+            | Message::Key { .. }
+            | Message::Pointer { .. }
+            | Message::Button { .. }
+            | Message::Wheel { .. } => input(Input {
+                message: &message,
+                released: &released,
+            }),
+            Message::Visibility(_) | Message::Resize(_) | Message::Ack(_) | Message::Refresh(_) => {
+                if !released.is_empty() {
+                    input(Input {
+                        message: &message,
+                        released: &released,
+                    })
+                }
+            }
+            _ => bail!("unexpected display control"),
         }
     }
 }

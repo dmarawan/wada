@@ -3,7 +3,11 @@ use anyhow::{Context, Result, ensure};
 use graphics::Graphics;
 use std::{
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -20,17 +24,114 @@ use windows::{
             Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET},
         },
         System::LibraryLoader::GetModuleHandleW,
-        UI::{HiDpi::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::*,
+            Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_F4, VK_MENU},
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
 
+/// What the window saw, in the order it saw it. Only the focused window
+/// gets keyboard and mouse messages, and the viewer installs no hooks.
+enum Event {
+    Focus(bool),
+    Key { code: u16, pressed: bool },
+    Move { x: i32, y: i32 },
+    Button { code: u16, pressed: bool },
+    Wheel { horizontal: bool, value: i32 },
+}
+
+static EVENTS: OnceLock<SyncSender<Event>> = OnceLock::new();
+// A full queue means the worker stopped draining. Releases would be lost,
+// so the worker ends the session instead of guessing.
+static OVERFLOW: AtomicBool = AtomicBool::new(false);
+// Nothing queues while the viewer waits for the guest to connect.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn post(event: Event) {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(tx) = EVENTS.get()
+        && let Err(TrySendError::Full(_)) = tx.try_send(event)
+    {
+        OVERFLOW.store(true, Ordering::Relaxed);
+    }
+}
+
+fn button(msg: u32, w: WPARAM) -> Option<(u16, bool)> {
+    Some(match msg {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => (0x110, msg == WM_LBUTTONDOWN),
+        WM_RBUTTONDOWN | WM_RBUTTONUP => (0x111, msg == WM_RBUTTONDOWN),
+        WM_MBUTTONDOWN | WM_MBUTTONUP => (0x112, msg == WM_MBUTTONDOWN),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => (
+            match (w.0 >> 16) as u16 {
+                1 => 0x113, // BTN_SIDE
+                2 => 0x114, // BTN_EXTRA
+                _ => return None,
+            },
+            msg == WM_XBUTTONDOWN,
+        ),
+        _ => return None,
+    })
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // Client coordinates are signed 16-bit values while the mouse is captured.
+    let at = || Event::Move {
+        x: (l.0 & 0xffff) as i16 as i32,
+        y: ((l.0 >> 16) & 0xffff) as i16 as i32,
+    };
     // SAFETY: Windows supplies the window procedure arguments.
     unsafe {
-        if msg == WM_DESTROY {
-            PostQuitMessage(0);
-            return LRESULT(0);
+        match msg {
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                if msg == WM_KILLFOCUS {
+                    let _ = ReleaseCapture();
+                }
+                post(Event::Focus(msg == WM_SETFOCUS));
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                // Bit 30 marks auto-repeat. The guest repeats keys itself.
+                let repeat = l.0 >> 30 & 1 == 1;
+                let scan = (l.0 >> 16 & 0xff) as u8;
+                if let Some(code) = crate::keymap::evdev(scan, l.0 >> 24 & 1 == 1)
+                    && !(pressed && repeat)
+                {
+                    post(Event::Key { code, pressed });
+                }
+                // Keep Alt+F4 for closing the window, but don't let a lone
+                // Alt open the system menu and swallow the next key.
+                let alt_f4 = w.0 == usize::from(VK_F4.0) && GetKeyState(VK_MENU.0.into()) < 0;
+                if matches!(msg, WM_SYSKEYDOWN | WM_SYSKEYUP) && !alt_f4 {
+                    return LRESULT(0);
+                }
+            }
+            WM_MOUSEMOVE => post(at()),
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => post(Event::Wheel {
+                horizontal: msg == WM_MOUSEHWHEEL,
+                value: i32::from((w.0 >> 16) as u16 as i16),
+            }),
+            _ => {
+                if let Some((code, pressed)) = button(msg, w) {
+                    post(at());
+                    post(Event::Button { code, pressed });
+                    // Keep receiving the release if it happens outside.
+                    if pressed {
+                        SetCapture(hwnd);
+                    } else if w.0 & 0x73 == 0 {
+                        let _ = ReleaseCapture();
+                    }
+                    return LRESULT(0);
+                }
+            }
         }
         DefWindowProcW(hwnd, msg, w, l)
     }
@@ -152,19 +253,148 @@ fn device_lost(err: &anyhow::Error) -> bool {
     })
 }
 
-fn display(mut stream: Connection, hwnd: HWND, mode: Mode, measure: bool) -> Result<()> {
+/// Viewer-side input state that outlives single messages.
+#[derive(Default)]
+struct Input {
+    want_focus: bool,
+    inside: bool,
+}
+
+impl Input {
+    // Follow the window's focus whenever the protocol allows it, so focus
+    // returns by itself after a resize once the new image is up.
+    fn sync(&self, v: &mut Session, out: &mut impl Write) -> Result<()> {
+        if self.want_focus != v.focused() {
+            let msg = Message::Focus(self.want_focus);
+            if v.allows(&msg) {
+                v.send(out, &msg)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn handle(
+        &mut self,
+        event: Event,
+        v: &mut Session,
+        out: &mut impl Write,
+        hwnd: HWND,
+    ) -> Result<()> {
+        let msg = match event {
+            Event::Focus(f) => {
+                self.want_focus = f;
+                return self.sync(v, out);
+            }
+            Event::Move { x, y } => {
+                let (Some(mode), Some((w, h))) = (v.mode(), size(hwnd)?) else {
+                    return Ok(());
+                };
+                let Some((x, y)) = crate::keymap::pointer(mode, w, h, x, y) else {
+                    self.inside = false;
+                    return Ok(());
+                };
+                self.inside = true;
+                Message::Pointer { x, y }
+            }
+            // Clicks in the bars do nothing. Their releases still pass,
+            // since the session drops a release for a button that is up.
+            Event::Button { pressed: true, .. } if !self.inside => return Ok(()),
+            Event::Button { code, pressed } => Message::Button { code, pressed },
+            Event::Key { code, pressed } => Message::Key { code, pressed },
+            Event::Wheel { horizontal, value } => Message::Wheel {
+                horizontal,
+                value: value.clamp(
+                    -wada_core::display::MAX_WHEEL,
+                    wada_core::display::MAX_WHEEL,
+                ),
+            },
+        };
+        // Input is dropped, not queued, while the session can't take it.
+        if v.allows(&msg) {
+            v.send(out, &msg)?;
+        }
+        Ok(())
+    }
+}
+
+fn display(
+    mut stream: Connection,
+    events: Receiver<Event>,
+    hwnd: HWND,
+    mode: Mode,
+    measure: bool,
+) -> Result<()> {
     let mut graphics = device(hwnd)?;
     let mut recovering = false;
     let mut v = Session::new(Side::Viewer);
     v.send(&mut stream, &Message::Hello(mode))?;
+    // SAFETY: Only compares window handles.
+    let foreground = unsafe { GetForegroundWindow() } == hwnd;
+    let mut input = Input {
+        want_focus: foreground,
+        inside: false,
+    };
+    ACTIVE.store(true, Ordering::Relaxed);
     let mut previous = size(hwnd)?;
     let mut changed = None;
+    let mut hidden = false;
     let mut start = Instant::now();
     let mut bytes = 0;
     loop {
         // There is no deadline on the first byte of an idle frame.
         if v.mode().is_some() {
             stream.watch.mark(false);
+        }
+        ensure!(
+            !OVERFLOW.load(Ordering::Relaxed),
+            "the window produced input faster than the guest took it"
+        );
+        // Coalesce motion, keeping it ordered against everything else.
+        let mut moved = None;
+        while let Ok(event) = events.try_recv() {
+            if let Event::Move { .. } = event {
+                moved = Some(event);
+                continue;
+            }
+            if let Some(m) = moved.take() {
+                input.handle(m, &mut v, &mut stream, hwnd)?;
+            }
+            input.handle(event, &mut v, &mut stream, hwnd)?;
+        }
+        if let Some(m) = moved {
+            input.handle(m, &mut v, &mut stream, hwnd)?;
+        }
+        input.sync(&mut v, &mut stream)?;
+
+        let current = size(hwnd)?;
+        if hidden && current.is_some() && v.allows(&Message::Visibility(true)) {
+            v.send(&mut stream, &Message::Visibility(true))?;
+            hidden = false;
+        }
+        if let (Some(mode), Some((w, h)), false) = (v.mode(), current, measure) {
+            if previous != current {
+                previous = current;
+                changed = Some(Instant::now());
+                // Rescale the picture we have while the guest catches up.
+                if graphics.has_image() {
+                    graphics.present(w, h)?;
+                }
+            }
+            let desired = Mode {
+                width: w.clamp(320, 1920),
+                height: h.clamp(200, 1080),
+                hz: mode.hz,
+            };
+            let msg = Message::Resize(desired);
+            let settled = changed.is_some_and(|t| t.elapsed() >= Duration::from_millis(150));
+            if desired != mode && settled && v.allows(&msg) {
+                v.send(&mut stream, &msg)?;
+                changed = None;
+            }
+        }
+
+        if !stream.stream.readable(10)? {
+            continue;
         }
         let frame = match v.receive(&mut stream)? {
             Message::Close => return Ok(()),
@@ -178,14 +408,12 @@ fn display(mut stream: Connection, hwnd: HWND, mode: Mode, measure: bool) -> Res
         };
         let mode = v.mode().context("missing output")?;
         let Some((w, h)) = size(hwnd)? else {
+            // Hiding is only allowed with a frame outstanding, so it can
+            // never cross one.
             v.send(&mut stream, &Message::Visibility(false))?;
             v.send(&mut stream, &Message::Refresh(frame.sequence))?;
             graphics.invalidate();
-            stream.watch.mark(false);
-            while size(hwnd)?.is_none() {
-                thread::sleep(Duration::from_millis(50));
-            }
-            v.send(&mut stream, &Message::Visibility(true))?;
+            hidden = true;
             continue;
         };
         let presented = graphics.upload(mode, &frame).and_then(|valid| {
@@ -228,23 +456,6 @@ fn display(mut stream: Connection, hwnd: HWND, mode: Mode, measure: bool) -> Res
                     }),
                 )?;
             }
-            v.send(&mut stream, &Message::Ack(frame.sequence))?;
-            continue;
-        }
-        // Send resize before returning credit so there is no race with
-        // another old-generation frame. Keep scaling during live sizing.
-        if previous != Some((w, h)) {
-            previous = Some((w, h));
-            changed = Some(Instant::now());
-        }
-        let desired = Mode {
-            width: w.clamp(320, 1920),
-            height: h.clamp(200, 1080),
-            hz: mode.hz,
-        };
-        if desired != mode && changed.is_some_and(|t| t.elapsed() >= Duration::from_millis(150)) {
-            v.send(&mut stream, &Message::Resize(desired))?;
-            changed = None;
         }
         v.send(&mut stream, &Message::Ack(frame.sequence))?;
     }
@@ -270,6 +481,8 @@ pub fn run() -> Result<()> {
         hz: 60,
     };
     let listener = hvsock::Listener::bind(vm, shared::service_id(PORT))?;
+    let (tx, events) = sync_channel(1024);
+    let _ = EVENTS.set(tx);
     let hwnd = window(mode, true)?;
     let handle = hwnd.0 as usize;
     // Keep accepting, socket reads and presentation off the message pump.
@@ -288,6 +501,7 @@ pub fn run() -> Result<()> {
                 stream,
                 watch: worker_watch,
             },
+            events,
             hwnd,
             mode,
             measure,
