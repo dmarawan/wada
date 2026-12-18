@@ -12,13 +12,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use wada_core::efi_boot;
 use wada_core::firewall::vmdk::{self, LINUX_TYPES, Names, VmdkPlan};
 use wada_core::gpt::GptPartition;
 use wada_core::guid::{Guid, types};
+use wada_core::host::vmware::boot_disk::{self, BootTarget};
 use wada_core::host::vmware::{self, Network, Settings};
 use wada_core::host::windows::{self as win, DiskIdentity, FoundDisk};
 
-use crate::vm::EnrollOptions;
+use crate::vm::{EnrollOptions, StartOptions};
 
 const ELEVATED: &str = "run from an elevated administrator terminal";
 /// The folder ACL: owned by Administrators, full control for SYSTEM and
@@ -52,11 +54,12 @@ impl Enrollment {
         }
     }
 
-    fn settings(&self) -> Result<Settings<'static>> {
+    fn settings(&self, boot_disk: bool) -> Result<Settings<'static>> {
         Ok(Settings {
             name: "Wada: Linux",
             memory_mib: self.memory_mib,
             cpus: self.cpus,
+            boot_disk,
             network: match self.network.as_str() {
                 "internet" => Network::Nat,
                 "none" => Network::Off,
@@ -431,7 +434,7 @@ pub fn enroll(o: EnrollOptions) -> Result<()> {
         network: network.to_owned(),
     };
     e.memory_mib = e.memory_mib / 4 * 4;
-    vmware::vmx(&e.settings()?)?;
+    vmware::vmx(&e.settings(false)?)?;
     let (disk, locks) = win::check_disk(&e.identity(), &approved)?;
     let (head, tail) = win::read_metadata(&disk)?;
     let plan = vmdk::plan(&disk.table, disk.geometry, &approved, head, tail)?;
@@ -472,6 +475,10 @@ fn remove(id: &str) -> Result<()> {
         fs::remove_dir_all(&vm)?;
     }
     fs::remove_file(&record)?;
+    let confirmed = enrolled_dir().join(format!("{id}.confirmed"));
+    if confirmed.exists() {
+        fs::remove_file(&confirmed)?;
+    }
     println!("Removed enrollment {id} and its VM folder. The disk was not touched.");
     Ok(())
 }
@@ -565,6 +572,62 @@ fn ignore_ctrl_c() {
     unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
 }
 
+/// The VM's boot disk, which starts the loader the PC's firmware starts
+/// from the shared ESP, or `None` when there is none to start: VMware's own
+/// firmware finds no loader on the shared disk (T50). Says which, either way.
+fn boot_image(disk: &FoundDisk, approved: &[Guid]) -> Option<Vec<u8>> {
+    let fallback = "The VM may stop at VMware's boot manager; pick the shared disk's loader there.";
+    let Some(esp) = disk
+        .table
+        .partitions
+        .iter()
+        .find(|p| p.type_guid == types::EFI_SYSTEM && approved.contains(&p.unique_guid))
+    else {
+        println!("No EFI system partition is shared with the VM. {fallback}");
+        return None;
+    };
+    let options = match win::firmware::boot_options() {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("This PC's firmware has no UEFI boot order. {fallback}");
+            return None;
+        }
+        Err(err) => {
+            println!("Could not read this PC's boot entries: {err}. {fallback}");
+            return None;
+        }
+    };
+    let Some(entry) = efi_boot::native_loader(&options, esp.unique_guid) else {
+        println!(
+            "This PC's firmware has no boot entry on partition {}. {fallback}",
+            esp.number
+        );
+        return None;
+    };
+    let path = entry.path.clone()?;
+    let target = BootTarget {
+        esp: esp.unique_guid,
+        path: path.clone(),
+    };
+    match boot_disk::image(&target) {
+        Ok(image) => {
+            println!(
+                "Boot: {path} on partition {}, as this PC's boot entry \"{}\" does, through \
+                 Wada's small boot disk (Limine {}). The VM's writes to that disk are thrown \
+                 away when it stops.",
+                esp.number,
+                entry.description,
+                boot_disk::LIMINE_VERSION
+            );
+            Some(image)
+        }
+        Err(err) => {
+            println!("{err}. {fallback}");
+            None
+        }
+    }
+}
+
 /// Writes one of Wada's files into the VM folder. The user may add files
 /// there, so the file is written in a staging folder only administrators
 /// can write, given [`FILE_SDDL`], and only then moved in: no handle the
@@ -594,17 +657,59 @@ fn write_checked(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn start(id: Option<String>) -> Result<()> {
+pub fn start(id: Option<String>, o: StartOptions) -> Result<()> {
+    let result = run(id, &o);
+    // From the shortcut, the console closes when Wada ends: keep it open on
+    // anything the person must read.
+    if o.quick
+        && let Err(err) | Ok(Outcome::Warned(err)) = &result
+    {
+        show_console();
+        eprintln!("{err:#}");
+        eprintln!("Press Enter to close this window.");
+        let _ = io::stdin().lock().read_line(&mut String::new());
+    }
+    match result {
+        Ok(Outcome::Warned(err)) if !o.quick => {
+            eprintln!("{err:#}");
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+enum Outcome {
+    Clean,
+    Warned(anyhow::Error),
+}
+
+fn run(id: Option<String>, o: &StartOptions) -> Result<Outcome> {
     protect_tree()?;
     let (id, e) = load(id)?;
-    let settings = e.settings()?;
-    let vmx = vmware::vmx(&settings)?;
     let exe = find_vmrun()?;
     let identity = e.identity();
     let (disk, locks) = win::check_disk(&identity, &e.partitions)?;
     let (head, tail) = win::read_metadata(&disk)?;
     let plan = vmdk::plan(&disk.table, disk.geometry, &e.partitions, head, tail)?;
     describe(&disk, &e.partitions, &plan, &locks);
+    let boot_image = boot_image(&disk, &e.partitions);
+    let vmx = vmware::vmx(&e.settings(boot_image.is_some())?)?;
+    let names = Names {
+        drive: disk.number,
+        head: vmware::HEAD,
+        tail: vmware::TAIL,
+    };
+    let descriptor = plan.descriptor(&names)?;
+    let fingerprint = fingerprint(&[
+        format!("{identity:?}").as_bytes(),
+        plan.head(),
+        plan.tail(),
+        descriptor.as_bytes(),
+        vmx.as_bytes(),
+        boot_image.as_deref().unwrap_or(b"no boot disk"),
+    ]);
+    let confirmed = enrolled_dir().join(format!("{id}.confirmed"));
     let offline = offline_volumes(&locks)?;
     for v in &offline {
         println!(
@@ -618,7 +723,18 @@ pub fn start(id: Option<String>) -> Result<()> {
         e.cpus,
         network_text(&e.network)
     );
-    confirm("Start Linux in VMware? [y/N]")?;
+    let same = fs::read_to_string(&confirmed).is_ok_and(|t| t.trim() == fingerprint);
+    if o.quick && same {
+        println!("This is the plan you confirmed before: starting without asking.");
+    } else {
+        if o.quick {
+            println!(
+                "Wada asks because this plan is not one you confirmed before: something \
+                 changed, or this is the first start."
+            );
+        }
+        confirm("Start Linux in VMware? [y/N]")?;
+    }
 
     ignore_ctrl_c();
     // VMware locks and dismounts the exposed partitions' volumes itself
@@ -642,6 +758,9 @@ pub fn start(id: Option<String>) -> Result<()> {
         );
         println!("Brought {v} back online.");
     }
+    if !same {
+        fs::write(&confirmed, &fingerprint)?;
+    }
     let dir = vm_dir(&id);
     protect_vm(&dir)?;
     for entry in fs::read_dir(&dir)? {
@@ -653,16 +772,17 @@ pub fn start(id: Option<String>) -> Result<()> {
             dir.display()
         );
     }
-    let names = Names {
-        drive: disk.number,
-        head: vmware::HEAD,
-        tail: vmware::TAIL,
-    };
-    let descriptor = plan.descriptor(&names)?;
     vmdk::verify(&descriptor, &plan, &names)?;
     write_checked(&dir.join(vmware::HEAD), plan.head())?;
     write_checked(&dir.join(vmware::TAIL), plan.tail())?;
     write_checked(&dir.join(vmware::DESCRIPTOR), descriptor.as_bytes())?;
+    if let Some(image) = &boot_image {
+        write_checked(&dir.join(boot_disk::BOOT_IMAGE), image)?;
+        write_checked(
+            &dir.join(boot_disk::BOOT_DESCRIPTOR),
+            boot_disk::descriptor().as_bytes(),
+        )?;
+    }
     write_checked(&dir.join(vmware::VMX), vmx.as_bytes())?;
     vmdk::verify(
         &fs::read_to_string(dir.join(vmware::DESCRIPTOR))?,
@@ -674,11 +794,29 @@ pub fn start(id: Option<String>) -> Result<()> {
     let vmx_text = vmx_path
         .to_str()
         .context("the VM folder's path is not Unicode")?;
-    vmrun(&exe, &["start", vmx_text, "gui"])?;
+    if o.full_screen {
+        // vmrun has no full screen; Workstation's own command line does.
+        let ui = exe.with_file_name("vmware.exe");
+        ensure!(
+            ui.is_file(),
+            "{} is missing, so Wada cannot open VMware full screen",
+            ui.display()
+        );
+        Command::new(&ui)
+            .args(["-X", "-q", vmx_text])
+            .spawn()
+            .context("starting VMware")?;
+        wait_until_running(&exe, vmx_text)?;
+    } else {
+        vmrun(&exe, &["start", vmx_text, "gui"])?;
+    }
     println!(
         "Linux is running in VMware. Keep this window open, and shut Linux down from \
          inside to end the session."
     );
+    if o.quick {
+        minimize_console();
+    }
     let mut failures = 0;
     loop {
         thread::sleep(Duration::from_secs(3));
@@ -701,12 +839,144 @@ pub fn start(id: Option<String>) -> Result<()> {
          either system"
     );
     println!("The VM has stopped. Windows may mount the Linux partitions' volumes again.");
-    for v in offline_volumes(&locks)? {
-        eprintln!(
+    if let Some(v) = offline_volumes(&locks)?.first() {
+        return Ok(Outcome::Warned(anyhow::anyhow!(
             "warning: Windows took {v} offline during the session; the next wada start brings it \
              back online"
-        );
+        )));
     }
+    Ok(Outcome::Clean)
+}
+
+/// What the person confirmed: everything Wada writes for the VM and the
+/// disk it is for. Equal fingerprints mean the same plan.
+fn fingerprint(parts: &[&[u8]]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Waits for VMware to power the VM on, when Workstation's own window
+/// started it and so reports no failure back.
+fn wait_until_running(exe: &Path, vmx: &str) -> Result<()> {
+    for _ in 0..60 {
+        thread::sleep(Duration::from_secs(2));
+        if vmrun(exe, &["list"]).is_ok_and(|list| vmware::is_running(&list, vmx)) {
+            return Ok(());
+        }
+    }
+    bail!("VMware did not power the VM on within two minutes; its window says why")
+}
+
+fn minimize_console() {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
+    // SAFETY: no arguments; a null result means no console window.
+    let window = unsafe { GetConsoleWindow() };
+    if !window.is_null() {
+        // SAFETY: `window` is this process's console window.
+        unsafe { ShowWindow(window, SW_MINIMIZE) };
+    }
+}
+
+fn show_console() {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_RESTORE, ShowWindow};
+    // SAFETY: as in minimize_console.
+    let window = unsafe { GetConsoleWindow() };
+    if !window.is_null() {
+        // SAFETY: as in minimize_console.
+        unsafe { ShowWindow(window, SW_RESTORE) };
+    }
+}
+
+const SHORTCUT_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$path = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Linux (Wada).lnk'
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
+$s.TargetPath = $env:WADA_LNK_TARGET
+$s.Arguments = $env:WADA_LNK_ARGS
+$s.WorkingDirectory = Split-Path -Parent $env:WADA_LNK_TARGET
+$s.Description = 'Start Linux in VMware with Wada'
+if ($env:WADA_LNK_ICON) { $s.IconLocation = "$env:WADA_LNK_ICON,0" }
+$s.Save()
+$path
+"#;
+
+/// Puts a desktop shortcut that runs `wada start <id> --quick`.
+pub fn shortcut(id: Option<String>, full_screen: bool) -> Result<()> {
+    protect_tree()?;
+    let (id, _) = load(id)?;
+    // The shortcut runs Wada as administrator on every click, so it runs a
+    // copy only administrators can change, not the one in Downloads.
+    let bin = root().join("bin");
+    protect(&bin)?;
+    let target = bin.join("wada.exe");
+    let current = std::env::current_exe()?;
+    if fs::canonicalize(&current).ok() != fs::canonicalize(&target).ok() {
+        let staged = bin.join("wada.exe.new");
+        fs::copy(&current, &staged)?;
+        fs::rename(&staged, &target).with_context(|| {
+            format!(
+                "replacing {}; is Wada running from it? End that session first",
+                target.display()
+            )
+        })?;
+    }
+    let mut args = format!("start {id} --quick");
+    if full_screen {
+        args.push_str(" --full-screen");
+    }
+    let icon = find_vmrun()
+        .map(|vmrun| vmrun.with_file_name("vmware.exe"))
+        .ok()
+        .filter(|ui| ui.is_file());
+    let system = std::env::var_os("SystemRoot").context("SystemRoot is not set")?;
+    let powershell = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = Command::new(powershell);
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", SHORTCUT_SCRIPT])
+        .env("WADA_LNK_TARGET", &target)
+        .env("WADA_LNK_ARGS", &args);
+    if let Some(icon) = &icon {
+        command.env("WADA_LNK_ICON", icon);
+    } else {
+        command.env_remove("WADA_LNK_ICON");
+    }
+    let out = command.output().context("running PowerShell")?;
+    ensure!(
+        out.status.success(),
+        "PowerShell could not make the shortcut: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    let mut link = fs::read(&path)?;
+    run_as_administrator(&mut link)?;
+    fs::write(&path, &link)?;
+    println!(
+        "Put {} on your desktop. Each click asks Windows for administrator rights, runs \
+         Wada's checks and starts Linux, without asking when the plan is the one you last \
+         confirmed. After you update Wada, run wada shortcut again from the new copy.",
+        path.display()
+    );
+    Ok(())
+}
+
+/// Sets the shell link's RunAsUser flag, the "Run as administrator" box in
+/// its properties, which WScript.Shell cannot set (MS-SHLLINK 2.1.1).
+fn run_as_administrator(link: &mut [u8]) -> Result<()> {
+    const HEADER_SIZE: u32 = 0x4C;
+    const RUN_AS_USER: u32 = 0x2000;
+    ensure!(
+        link.len() >= HEADER_SIZE as usize && link[..4] == HEADER_SIZE.to_le_bytes(),
+        "the shortcut is not a shell link"
+    );
+    let flags = u32::from_le_bytes(link[20..24].try_into()?) | RUN_AS_USER;
+    link[20..24].copy_from_slice(&flags.to_le_bytes());
     Ok(())
 }
 
@@ -724,6 +994,30 @@ fn offline_volumes(volumes: &[String]) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fingerprint_changes_with_any_part_and_where_parts_split() {
+        let base = fingerprint(&[b"ab", b"c"]);
+        assert_eq!(base, fingerprint(&[b"ab", b"c"]));
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, fingerprint(&[b"a", b"bc"]));
+        assert_ne!(base, fingerprint(&[b"ab", b"d"]));
+        assert_ne!(base, fingerprint(&[b"ab", b"c", b""]));
+    }
+
+    #[test]
+    fn the_shortcut_gets_run_as_administrator_and_nothing_else() {
+        let mut link = vec![0u8; 0x60];
+        link[..4].copy_from_slice(&0x4Cu32.to_le_bytes());
+        link[20..24].copy_from_slice(&0x0000_0083u32.to_le_bytes());
+        let before = link.clone();
+        run_as_administrator(&mut link).unwrap();
+        assert_eq!(u32::from_le_bytes(link[20..24].try_into().unwrap()), 0x2083);
+        assert_eq!(link[..20], before[..20]);
+        assert_eq!(link[24..], before[24..]);
+        assert!(run_as_administrator(&mut [0u8; 8]).is_err());
+        assert!(run_as_administrator(&mut [0u8; 0x60]).is_err());
+    }
 
     #[test]
     fn default_sizes_stay_in_range() {
@@ -761,6 +1055,6 @@ mod tests {
         };
         let text = serde_json::to_string(&e).unwrap();
         assert_eq!(serde_json::from_str::<Enrollment>(&text).unwrap(), e);
-        assert_eq!(e.settings().unwrap().network, Network::Nat);
+        assert_eq!(e.settings(false).unwrap().network, Network::Nat);
     }
 }

@@ -2,7 +2,7 @@
 //! claims and final revalidation. No disk path or arbitrary command-line
 //! fragments cross this boundary. There is deliberately no CLI entry point.
 
-mod firmware;
+pub(crate) mod firmware;
 #[cfg(test)]
 mod net_tests;
 mod ovmf;

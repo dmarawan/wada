@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::files::{self, at};
-use super::{Change, Generator, Plan, initramfs, services};
+use super::{Change, Generator, Plan, graphics, initramfs, services};
 
 pub const DIR: &str = "/var/lib/wada";
 pub const PATH: &str = "/var/lib/wada/prepare-linux.json";
@@ -68,7 +68,9 @@ impl Journal {
                     ..
                 } => {
                     ensure!(
-                        initramfs::is_dropin(path) || services::is_dropin(path),
+                        initramfs::is_dropin(path)
+                            || services::is_dropin(path)
+                            || graphics::is_wadas(path),
                         "the journal names {path}, which Wada never writes"
                     );
                     ensure!(files::sha256(contents.as_bytes()) == *sha256);

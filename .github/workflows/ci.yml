@@ -28,6 +28,17 @@ jobs:
           sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs mtools
           echo "WADA_REQUIRE_IMAGE_TOOLS=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace
+      - name: Build wada for Linux, for wada prepare on the person's machine
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p wada-cli
+          mkdir wada-linux
+          cp target/release/wada wada-linux/
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wada-linux
+          path: wada-linux/
 
   # Builds with the oldest Rust the workspace claims to support. Keep the
   # version here equal to `rust-version` in Cargo.toml.
@@ -89,6 +100,8 @@ jobs:
           test "$(dpkg-query -W -f '${Version}' passt | sed -n 's/^0\.0~git\([0-9]\{8\}\).*/\1/p')" -ge 20250415
       - name: Boot the descriptor-backed image twice without privileges
         run: cargo test --locked -p wada-core --lib host::qemu::tests::boot_ovmf -- --ignored --exact --nocapture
+      - name: Chainload the shared disk's loader through the VMware boot disk
+        run: cargo test --locked -p wada-core --lib host::vmware::boot_disk::tests::ovmf_boots_the_shared_disks_loader_through_the_boot_disk -- --ignored --exact --nocapture
       - name: Check the guest network under the service unit's sandbox
         run: |
           set -eo pipefail

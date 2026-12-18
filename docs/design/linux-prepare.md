@@ -68,6 +68,12 @@ private copy with a new partition GUID and a new FAT volume ID.
   - `fprintd.service`: a fingerprint reader.
 
   `power-profiles-daemon` is left alone: it already copes with a VM.
+- **Hyprland in VMware.** When Hyprland is installed, `/etc/profile.d/wada-vmware.sh`
+  sets `QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1` only when
+  `systemd-detect-virt --vm` says `vmware`. GPU clients fail on VMware's
+  vmwgfx under Hyprland and Omarchy's desktop stays black
+  ([T50](windows-host-vmware.md#the-linux-guest-t50)); the native boot and
+  other VMs keep the GPU. greetd and login shells read `/etc/profile.d`.
 - Then `systemctl daemon-reload` (fstab and the drop-ins), then the
   initramfs generator if a drop-in for it was written.
 

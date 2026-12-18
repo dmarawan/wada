@@ -8,6 +8,7 @@ pub mod bcd;
 pub mod classify;
 mod crc32;
 pub mod doctor;
+pub mod efi_boot;
 pub mod fat;
 pub mod firewall;
 pub mod gpt;

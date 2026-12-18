@@ -268,7 +268,8 @@ Then on the person's real disk (partitions 3 and 4 of disk 0):
 |---|---|---|
 | 4 | No boot entry; Limine booted from the firmware's file browser, LUKS unlocked, then the guest's first write, the ESP's boot sector when mounting `/boot`, failed with "The device is not ready" | The ESP volume had been left offline, by what is unknown; it stayed online through run 5. `wada start` now brings exposed volumes back online after the confirmation, and warns if one is offline when the VM stops |
 | 5 | Second `wada start` refused: VMware writes an empty `wada.vmsd` at every power-on | `.vmsd` is no longer leftover state |
-| 6 | Omarchy booted to its desktop session; consoles and login work. Omarchy's Hyprland shows black (pointer only, "Cannot commit when a page-flip is awaiting"), plain Hyprland with no config draws normally | Open: which part of Omarchy's Hyprland setup, T50 |
+| 6 | Omarchy booted to its desktop session; consoles and login work. Omarchy's Hyprland shows black (pointer only, "Cannot commit when a page-flip is awaiting"), plain Hyprland with no config draws normally | Found in T50: Omarchy's Quickshell shell and other GPU clients fail on vmwgfx (`wl_surface.attach` invalid arguments, then no EGL surface), and its startup cover stays up. With `QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1` the desktop, launcher and terminal work |
+| 7 | The build from CI run 50316012820 (boot disk, virtual hardware 21, one-click start, `wada prepare`'s Hyprland fix): the person reports it works | |
 
 Still open:
 
@@ -282,20 +283,93 @@ Still open:
 T10 already adds `nofail` to the NTFS mounts of D: and E:, which the guest
 cannot read. Still to check:
 
-- Boot: a new VM has empty firmware boot entries, so it boots the ESP's
-  fallback loader `EFI/BOOT/BOOTX64.EFI`. If Limine is not there,
-  `wada prepare` adds a copy, recorded and undoable. The native firmware
-  keeps its own entry.
+- Boot: a new VM has empty firmware boot entries, so VMware's firmware
+  looks for the fallback loader `EFI/BOOT/BOOTX64.EFI`. Omarchy's ESP has
+  none ("No compatible bootloader found" in run 3), so Wada gives the VM a
+  second, small boot disk instead of touching the ESP:
+  - `wada start` reads the PC firmware's `BootOrder` and `Boot####`
+    entries through Windows (`GetFirmwareEnvironmentVariableW`, with
+    SeSystemEnvironmentPrivilege enabled for the process; read only) and
+    takes the first active entry whose device path names the shared ESP's
+    partition GUID and an `.efi` file.
+  - It builds `boot.img` (38 MiB, GPT, one FAT32 ESP) holding Limine 11.4.1
+    (vendored in `crates/wada-core/assets/limine`, hash checked by a test)
+    as `EFI/BOOT/BOOTX64.EFI`, next to a `limine.conf` with no menu that
+    chainloads `guid(<ESP partition GUID>):<that path>`. The same entry
+    always gives the same bytes.
+  - `boot.vmdk` describes it as a read-only flat extent; the `.vmx` puts it
+    at `sata0:1`, independent-nonpersistent, after the shared disk. The
+    firmware finds no loader on `sata0:0` and starts the boot disk's.
+  - The confirmation names the path and the firmware entry it came from.
+    With no entry, no shared ESP or no UEFI boot order, the VM gets no boot
+    disk and Wada says it may stop at VMware's boot manager.
+  - An ignored test boots the image in OVMF next to a disk whose ESP holds
+    only a test loader at a non-fallback path, and waits for that loader's
+    output; CI runs it in the `qemu-ovmf` job.
+- The guest's clock: VMware gives the guest's RTC as local time by default,
+  so the `.vmx` sets `rtc.diffFromUTC = "0"`: Omarchy keeps the RTC in UTC.
 - Kernel updates inside the VM write the real ESP, the same one the native
   boot uses, so both stay consistent. The private ESP problem (T42) does not
   arise with this layout.
-- Omarchy's Hyprland session draws nothing on vmwgfx (run 6) although a
-  Hyprland with no config draws normally: find the setting, then apply a
-  fix only when the guest runs in VMware. Capture Hyprland's log from a
-  console before starting it, since its key bindings take Ctrl+Alt+Fn once
-  it runs.
+- Omarchy's Hyprland session draws nothing on vmwgfx (run 6): its GPU
+  clients fail there. `wada prepare` on Linux adds
+  `/etc/profile.d/wada-vmware.sh` when Hyprland is installed, recorded and
+  undoable, which sets `QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1`
+  only when `systemd-detect-virt --vm` says `vmware`, so the native session
+  keeps the GPU. A fix on the GPU path (T51) would replace it.
 - open-vm-tools for clipboard and resizing, optional.
 - Shut Omarchy down fully, never hibernate, before booting it in the VM.
+
+## One-click start (T53)
+
+`wada shortcut [id] [--full-screen]`, run as administrator, puts
+`Linux (Wada).lnk` on the desktop:
+
+- It runs `ProgramData\Wada\bin\wada.exe start <id> --quick`. The
+  shortcut asks for administrator rights on every click, so it runs a copy
+  that only administrators can change, never the one in Downloads.
+- The "Run as administrator" flag (RunAsUser in MS-SHLLINK) is set in the
+  file, since WScript.Shell cannot set it. The icon is VMware's.
+
+`wada start --quick` runs every check of a normal start and shows the same
+plan. The question is skipped only when the plan's fingerprint equals the
+one stored when the person last confirmed. The fingerprint is a SHA-256 over
+the disk's identity, the GPT copies, the descriptor, the `.vmx` and the boot
+disk, so a moved drive number, a changed partition table, other memory or a
+new boot entry all ask again. It is stored in `enrolled\<id>.confirmed`, which
+only administrators can write, after the checks that follow the question.
+Removing the enrollment removes it.
+
+From the shortcut the console closes when Wada ends: `--quick` minimizes it
+once the VM runs, and shows it again and waits for Enter on an error or a
+warning.
+
+`--full-screen` starts the VM with Workstation's own `vmware.exe -X -q`
+(power on full screen, close the tab at power off), since `vmrun` has no
+full screen, then waits up to two minutes for `vmrun list` to show it.
+
+## Graphics (T51)
+
+VMware Workstation has no GPU passthrough. The guest's graphics go through
+VMware's SVGA device: Mesa's `svga` driver in the guest, DirectX 11 on the
+host's GPU. That is hardware accelerated, good for a desktop, video and
+light 3D, and far from native for games. Near-native graphics from a
+Windows host on a single-GPU PC would need Hyper-V GPU partitioning with
+Microsoft's `dxgkrnl` driver, which is not in the mainline kernel and
+needs closed parts of the Windows driver copied into the guest; Hyper-V
+also attaches only whole, offline physical disks, not single partitions,
+so the shared disk could not be guarded as it is here. Not pursued.
+
+What Wada does:
+
+- `virtualHW.version = "21"` (Workstation 17.5 and later). Version 20 is
+  the first that gives Linux guests OpenGL 4.3; 19 gave 3.3.
+- `svga.graphicsMemoryKB`: half the VM's memory, at most 4 GiB.
+- Omarchy's GPU clients fail on vmwgfx (run 6): the shell and terminal
+  disconnect with "invalid arguments for wl_surface.attach", which libwayland
+  raises when a request names an object the compositor does not have, here
+  most likely a buffer whose dmabuf Hyprland could not import. Until the
+  cause is found, the guest runs them with software rendering (T50).
 
 ## Threat model and open questions
 

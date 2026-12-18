@@ -6,6 +6,7 @@ fn settings() -> Settings<'static> {
         memory_mib: 8192,
         cpus: 4,
         network: Network::Nat,
+        boot_disk: false,
     }
 }
 
@@ -29,6 +30,8 @@ fn the_vm_boots_uefi_from_the_descriptor_and_cannot_suspend_or_share() {
         ("sata0:0.fileName", DESCRIPTOR),
         ("sata0:0.mode", "independent-persistent"),
         ("mks.enable3d", "TRUE"),
+        ("virtualHW.version", "21"),
+        ("svga.graphicsMemoryKB", "4194304"),
         ("snapshot.disabled", "TRUE"),
         ("suspend.disabled", "TRUE"),
         ("isolation.tools.hgfs.disable", "TRUE"),
@@ -58,6 +61,28 @@ fn the_vm_boots_uefi_from_the_descriptor_and_cannot_suspend_or_share() {
     let n = keys.len();
     keys.dedup();
     assert_eq!(keys.len(), n);
+}
+
+#[test]
+fn the_boot_disk_comes_after_the_shared_disk_and_keeps_no_writes() {
+    let text = vmx(&Settings {
+        boot_disk: true,
+        ..settings()
+    })
+    .unwrap();
+    let disks: Vec<_> = text.lines().filter(|l| l.contains(".fileName")).collect();
+    assert_eq!(
+        disks,
+        [
+            r#"sata0:0.fileName = "disk.vmdk""#,
+            r#"sata0:1.fileName = "boot.vmdk""#
+        ]
+    );
+    assert_eq!(
+        value(&text, "sata0:1.mode"),
+        Some("independent-nonpersistent")
+    );
+    assert_eq!(value(&text, "rtc.diffFromUTC"), Some("0"));
 }
 
 #[test]

@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 
 use thiserror::Error;
 
+pub mod boot_disk;
+
 /// Files in the VM folder that Wada writes before every start.
 pub const VMX: &str = "wada.vmx";
 pub const DESCRIPTOR: &str = "disk.vmdk";
@@ -27,6 +29,8 @@ pub struct Settings<'a> {
     pub memory_mib: u32,
     pub cpus: u8,
     pub network: Network,
+    /// Attach Wada's own boot disk ([`boot_disk`]) behind the shared disk.
+    pub boot_disk: bool,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -62,8 +66,9 @@ pub fn vmx(s: &Settings) -> Result<String, VmxError> {
     let mut set = |key: &str, value: &str| lines.push((key.to_owned(), value.to_owned()));
     set(".encoding", "UTF-8");
     set("config.version", "8");
-    // Workstation 16.2 and later.
-    set("virtualHW.version", "19");
+    // Workstation 17.5 and later. Version 20 is the first whose SVGA device
+    // gives Linux guests OpenGL 4.3 rather than 3.3.
+    set("virtualHW.version", "21");
     set("displayName", s.name);
     set("guestOS", "other5xlinux-64");
     set("firmware", "efi");
@@ -101,6 +106,20 @@ pub fn vmx(s: &Settings) -> Result<String, VmxError> {
     ] {
         set(key, value);
     }
+    // Room for a compositor's and its clients' textures, within half the
+    // VM's memory.
+    let graphics_kib = (u64::from(s.memory_mib) * 1024 / 2).min(4 * 1024 * 1024);
+    set("svga.graphicsMemoryKB", &graphics_kib.to_string());
+    if s.boot_disk {
+        // Behind the shared disk: the firmware tries SATA 0:0 first, finds
+        // no fallback loader there and goes on to this one. Writes to it
+        // are gone at power-off.
+        set("sata0:1.present", "TRUE");
+        set("sata0:1.fileName", boot_disk::BOOT_DESCRIPTOR);
+        set("sata0:1.mode", "independent-nonpersistent");
+    }
+    // The guest clock reads UTC, as Linux expects, not Windows' local time.
+    set("rtc.diffFromUTC", "0");
     match s.network {
         Network::Nat => {
             set("ethernet0.present", "TRUE");

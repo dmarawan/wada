@@ -690,5 +690,7 @@ pub fn unchanged(disk: &FoundDisk) -> io::Result<bool> {
     Ok(read_disk(disk.number)?.as_ref() == Some(disk))
 }
 
+pub mod firmware;
+
 #[cfg(test)]
 mod shared_disk_tests;

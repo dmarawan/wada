@@ -8,7 +8,7 @@ use serde::Deserialize;
 use super::Error;
 
 #[derive(Debug)]
-pub(super) struct Firmware {
+pub(crate) struct Firmware {
     pub code: String,
     pub template: String,
 }
@@ -141,7 +141,7 @@ fn select(dir: &Path, size: impl Fn(&Path) -> Option<u64>) -> Result<Firmware, E
     )))
 }
 
-pub(super) fn discover() -> Result<Firmware, Error> {
+pub(crate) fn discover() -> Result<Firmware, Error> {
     select(Path::new("/usr/share/qemu/firmware"), |path| {
         fs::metadata(path)
             .ok()

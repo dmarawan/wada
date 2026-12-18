@@ -1,6 +1,7 @@
 //! Native Linux preparation: the virtio drivers the VM's root disk needs go
 //! into the initramfs, fstab mounts whose partitions the VM will not have
-//! become optional, and services that drive real hardware skip the VM.
+//! become optional, services that drive real hardware skip the VM, and
+//! Hyprland draws in software when the VM is VMware's.
 //!
 //! Every function takes the system's root directory. The real run uses `/`;
 //! tests lay out a fake system in a temporary directory. Nothing is ever
@@ -10,6 +11,7 @@
 mod checks;
 mod files;
 mod fstab;
+mod graphics;
 mod initramfs;
 mod journal;
 mod services;
@@ -185,6 +187,10 @@ pub fn inspect(root: &Path, guards: &[String]) -> Result<Plan> {
         plan.changes.extend(services.changes);
         plan.daemon_reload = true;
     }
+
+    let graphics = graphics::plan(root)?;
+    plan.notes.extend(graphics.notes);
+    plan.changes.extend(graphics.change);
 
     plan.warnings.extend(checks::hibernation(root));
     Ok(plan)

@@ -260,6 +260,36 @@ exit /b 0
         if (-not ($calls | Where-Object { $_ -like '-T ws start *wada.vmx* gui' })) { $failures += "wada start did not start the VM" }
         if (@($calls | Where-Object { $_ -like '-T ws list*' }).Count -lt 2) { $failures += "wada start did not wait for the VM to stop" }
 
+        # The shortcut's quick start: the plan just confirmed starts without
+        # a question (no input to answer one), and a changed plan asks.
+        Remove-Item -LiteralPath (Join-Path $work 'listed') -ErrorAction SilentlyContinue
+        $out = '' | & $wada start --quick 2>&1
+        $out | Out-Host
+        if ($LASTEXITCODE -ne 0) { $failures += "wada start --quick failed on the confirmed plan" }
+        if (-not ($out | Where-Object { "$_" -like '*plan you confirmed before*' })) { $failures += "wada start --quick asked about the confirmed plan" }
+        $confirmed = Join-Path $state "enrolled\$id.confirmed"
+        Set-Content -LiteralPath $confirmed -Value 'not this plan' -NoNewline
+        Remove-Item -LiteralPath (Join-Path $work 'listed') -ErrorAction SilentlyContinue
+        $out = 'n' | & $wada start --quick 2>&1
+        $out | Out-Host
+        if ($LASTEXITCODE -eq 0) { $failures += "wada start --quick started a plan nobody confirmed" }
+        if ((Get-Content -LiteralPath $confirmed -Raw) -ne 'not this plan') { $failures += "a refused start changed the confirmed plan" }
+
+        & $wada shortcut | Out-Host
+        if ($LASTEXITCODE -ne 0) { $failures += "wada shortcut failed" }
+        $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Linux (Wada).lnk'
+        if (Test-Path -LiteralPath $lnk) {
+            $bytes = [IO.File]::ReadAllBytes($lnk)
+            if (($bytes[0x15] -band 0x20) -eq 0) { $failures += "the shortcut does not run as administrator" }
+            $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+            "Shortcut: $($s.TargetPath) $($s.Arguments)"
+            if ($s.TargetPath -ne (Join-Path $state 'bin\wada.exe')) { $failures += "the shortcut does not run Wada's protected copy" }
+            if ($s.Arguments -ne "start $id --quick") { $failures += "the shortcut's arguments are $($s.Arguments)" }
+            Remove-Item -LiteralPath $lnk
+        } else {
+            $failures += "wada shortcut made no shortcut on the desktop"
+        }
+
         $vm = Join-Path $state "vmware\$id"
         $descriptor = Get-Content -LiteralPath (Join-Path $vm 'disk.vmdk') -Raw -ErrorAction SilentlyContinue
         $descriptor | Out-Host

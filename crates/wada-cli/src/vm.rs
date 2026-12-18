@@ -15,6 +15,17 @@ use anyhow::{Result, bail};
 use clap::Args;
 use serde_json::Value;
 
+#[derive(Args, Default)]
+pub struct StartOptions {
+    /// Start without asking when the plan is exactly the one you last confirmed; ask as
+    /// usual when anything changed. For the desktop shortcut. Windows host only.
+    #[arg(long)]
+    pub quick: bool,
+    /// Open VMware full screen. Windows host only.
+    #[arg(long)]
+    pub full_screen: bool,
+}
+
 #[derive(Args)]
 pub struct EnrollOptions {
     /// The Windows system partition, such as /dev/nvme0n1p3. Asked for when left out.
@@ -160,8 +171,12 @@ mod other {
     pub fn enroll(_: EnrollOptions) -> Result<()> {
         bail!(MESSAGE)
     }
-    pub fn start(_: Option<String>) -> Result<()> {
+    pub fn start(_: Option<String>, _: StartOptions) -> Result<()> {
         bail!(MESSAGE)
+    }
+    #[cfg(not(windows))]
+    pub fn shortcut(_: Option<String>, _: bool) -> Result<()> {
+        bail!("the desktop shortcut is for a Windows host")
     }
     pub fn status(_: Option<String>) -> Result<()> {
         bail!(MESSAGE)
@@ -174,9 +189,13 @@ mod other {
     }
 }
 #[cfg(windows)]
-pub use crate::windows_vm::{enroll, start};
+pub use crate::windows_vm::{enroll, shortcut, start};
 #[cfg(not(any(target_os = "linux", windows)))]
-pub use other::{enroll, start, status, stop, view};
+pub use other::{enroll, shortcut, start, status, stop, view};
+#[cfg(target_os = "linux")]
+pub fn shortcut(_: Option<String>, _: bool) -> Result<()> {
+    bail!("the desktop shortcut is for a Windows host")
+}
 #[cfg(windows)]
 pub use other::{status, stop, view};
 
@@ -412,7 +431,13 @@ mod linux {
         }
     }
 
-    pub fn start(id: Option<String>) -> Result<()> {
+    pub fn start(id: Option<String>, o: StartOptions) -> Result<()> {
+        if o.quick || o.full_screen {
+            bail!(
+                "--quick and --full-screen are for a Windows host; here, use wada view \
+                 --full-screen"
+            );
+        }
         let id = match id {
             Some(id) => id,
             None => match enrollments(Path::new(ENROLLED), uid()).as_slice() {

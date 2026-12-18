@@ -28,10 +28,21 @@ enum Command {
     Prepare(prepare::Options),
     /// Pick the Windows to boot as a VM and record it for the Wada service. Run with sudo.
     Enroll(vm::EnrollOptions),
-    /// Show the plan for booting the enrolled Windows as a VM, confirm, and start it.
+    /// Show the plan for booting the enrolled system as a VM, confirm, and start it.
     Start {
         /// The enrollment ID. Needed only if you have more than one.
         id: Option<String>,
+        #[command(flatten)]
+        options: vm::StartOptions,
+    },
+    /// Put a shortcut on the desktop that starts the enrolled Linux in one click. Windows
+    /// host; run as administrator.
+    Shortcut {
+        /// The enrollment ID. Needed only if you have more than one.
+        id: Option<String>,
+        /// Open VMware full screen.
+        #[arg(long)]
+        full_screen: bool,
     },
     /// Show the running VM in a window, with sound, clipboard and USB devices you pick.
     View {
@@ -79,7 +90,10 @@ fn run() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Enroll(options) => vm::enroll(options).map(|()| ExitCode::SUCCESS),
-        Command::Start { id } => vm::start(id).map(|()| ExitCode::SUCCESS),
+        Command::Start { id, options } => vm::start(id, options).map(|()| ExitCode::SUCCESS),
+        Command::Shortcut { id, full_screen } => {
+            vm::shortcut(id, full_screen).map(|()| ExitCode::SUCCESS)
+        }
         Command::View {
             session,
             full_screen,
