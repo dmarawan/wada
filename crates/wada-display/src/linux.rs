@@ -1,0 +1,138 @@
+use crate::grid;
+use anyhow::{Context, Result, bail};
+use std::{
+    fs::File,
+    io,
+    os::{
+        fd::{AsFd, AsRawFd, FromRawFd},
+        unix::net::UnixStream,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use wada_core::display::{Message, Mode, PORT, Session, Side};
+
+fn connect() -> io::Result<File> {
+    let addr = libc::sockaddr_vm {
+        svm_family: libc::AF_VSOCK as _,
+        svm_reserved1: 0,
+        svm_port: PORT,
+        svm_cid: libc::VMADDR_CID_HOST,
+        svm_zero: [0; 4],
+    };
+    // SAFETY: File takes sole ownership of a new descriptor. The fully
+    // initialized address and timeout remain live for each syscall.
+    unsafe {
+        let fd = libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = File::from_raw_fd(fd);
+        let timeout = libc::timeval {
+            tv_sec: 5,
+            tv_usec: 0,
+        };
+        for option in [libc::SO_SNDTIMEO, libc::SO_RCVTIMEO] {
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                option,
+                (&raw const timeout).cast(),
+                size_of_val(&timeout) as _,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        if libc::connect(fd, (&raw const addr).cast(), size_of_val(&addr) as _) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
+// A hidden output can wait indefinitely for Visibility(true). Leave the
+// normal five-second socket timeout in place for a partial message.
+pub fn wait_for_resume(stream: &impl AsFd) -> io::Result<()> {
+    let mut entry = libc::pollfd {
+        fd: stream.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: One live borrowed descriptor and one writable poll entry.
+    if unsafe { libc::poll(&mut entry, 1, -1) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn clock() -> impl FnMut(Mode) -> u64 {
+    let mut next = Instant::now();
+    let mut tick = 0;
+    move |m| {
+        let period = Duration::from_secs_f64(1.0 / m.hz as f64);
+        next += period;
+        thread::sleep(next.saturating_duration_since(Instant::now()));
+        let missed = next.elapsed().as_nanos() / period.as_nanos();
+        next += period.mul_f64(missed as f64);
+        tick += 1 + missed as u64;
+        tick
+    }
+}
+
+// Measure the same paced sender and protocol on AF_UNIX. Include CPU
+// reconstruction and receipts. This does not measure Hyper-V or D3D.
+fn bench(mode: Mode) -> Result<()> {
+    let (mut rx, tx) = UnixStream::pair()?;
+    let worker = thread::spawn(move || grid::serve(tx, clock()));
+    let mut v = Session::new(Side::Viewer);
+    v.send(&mut rx, &Message::Hello(mode))?;
+    let mut image = vec![0; (mode.width * mode.height * 4) as usize];
+    loop {
+        match v.receive(&mut rx)? {
+            Message::Ready(_) => continue,
+            Message::Frame(frame) => {
+                let mut src = frame.pixels.as_slice();
+                for r in frame.rects {
+                    for y in r.y..r.y + r.height {
+                        let dst = ((y * mode.width + r.x) * 4) as usize;
+                        let n = (r.width * 4) as usize;
+                        image[dst..dst + n].copy_from_slice(&src[..n]);
+                        src = &src[n..];
+                    }
+                }
+                std::hint::black_box(&image);
+                if frame.sequence > 2 * grid::PHASE {
+                    v.send(&mut rx, &Message::Close)?;
+                    break;
+                }
+                v.send(&mut rx, &Message::Ack(frame.sequence))?;
+            }
+            _ => bail!("unexpected benchmark message"),
+        }
+    }
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("sender panicked"))?
+}
+
+pub fn run() -> Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("send") => grid::serve(
+            connect().context("connecting to host CID 2 on the Wada display port")?,
+            clock(),
+        ),
+        Some("bench") => {
+            println!("AF_UNIX local stream with CPU receiver, paced at 60 Hz");
+            for (width, height) in [(1280, 720), (1920, 1080)] {
+                bench(Mode {
+                    width,
+                    height,
+                    hz: 60,
+                })?;
+            }
+            Ok(())
+        }
+        _ => bail!("usage: wada-display send | bench"),
+    }
+}

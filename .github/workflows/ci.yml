@@ -28,6 +28,23 @@ jobs:
           sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs mtools qemu-utils
           echo "WADA_REQUIRE_IMAGE_TOOLS=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace
+      - name: Check for a Hyper-V host for display testing
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vmms = Get-Service vmms -ErrorAction SilentlyContinue
+          if ($vmms -and $vmms.Status -eq 'Running' -and (Get-Command Get-VM -ErrorAction SilentlyContinue)) {
+            Write-Host 'Hyper-V management available'
+          } else {
+            Write-Host 'No running Hyper-V management service and tools. Only the local WARP test ran.'
+          }
+      - name: Build the standalone display probe
+        run: cargo build --release --locked -p wada-display
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wada-display-${{ runner.os }}
+          path: target/release/wada-display${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
       - name: Build wada for Linux, for wada prepare on the person's machine
         if: runner.os == 'Linux'
         run: |
