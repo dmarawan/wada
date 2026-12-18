@@ -686,6 +686,16 @@ fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
     }
     write_checked(&folder.join(BOOT_VHDX), &boot)?;
     drop(boot);
+    // Windows fails every write to an offline volume's sectors, even under
+    // Wada's lock, and Linux would see I/O errors on its EFI partition.
+    for v in super::offline_volumes(&locks)? {
+        win::bring_online(&v)?;
+        ensure!(
+            !win::volume_offline(&v)?,
+            "Windows keeps {v} offline; nothing was started"
+        );
+        println!("Brought {v} back online.");
+    }
     // Held until the VM is off: Windows cannot mount Linux's volumes, and
     // Wada's writes reach them.
     let admission = win::admit_disk(&identity, &e.partitions)?;

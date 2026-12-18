@@ -22,6 +22,7 @@ use windows::{
         Graphics::{
             Direct3D::*,
             Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET},
+            Gdi::{BLACK_BRUSH, GetStockObject, HBRUSH},
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -147,6 +148,8 @@ fn window(mode: Mode, visible: bool) -> Result<HWND> {
             lpfnWndProc: Some(proc),
             lpszClassName: w!("WadaDisplay"),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            // Black, not white, while no picture has arrived.
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
             ..Default::default()
         };
         ensure!(RegisterClassW(&class) != 0, "cannot register viewer window");
@@ -319,7 +322,7 @@ impl Input {
 
 fn display(
     mut stream: Connection,
-    events: Receiver<Event>,
+    events: &Receiver<Event>,
     hwnd: HWND,
     mode: Mode,
     measure: bool,
@@ -327,7 +330,16 @@ fn display(
     let mut graphics = device(hwnd)?;
     let mut recovering = false;
     let mut v = Session::new(Side::Viewer);
-    v.send(&mut stream, &Message::Hello(mode))?;
+    // A reconnect starts at the window's current size.
+    let hello = match (measure, size(hwnd)?) {
+        (false, Some((w, h))) => Mode {
+            width: w.clamp(320, 1920),
+            height: h.clamp(200, 1080),
+            hz: mode.hz,
+        },
+        _ => mode,
+    };
+    v.send(&mut stream, &Message::Hello(hello))?;
     // SAFETY: Only compares window handles.
     let foreground = unsafe { GetForegroundWindow() } == hwnd;
     let mut input = Input {
@@ -488,24 +500,34 @@ pub fn run() -> Result<()> {
     // Keep accepting, socket reads and presentation off the message pump.
     let watch = Watch::default();
     let worker_watch = watch.clone();
+    // One guest at a time. A second connection waits in the backlog until
+    // the first ends, and a guest that goes away can connect again while
+    // the window stays open.
     let worker = thread::spawn(move || -> Result<()> {
-        let stream = listener.accept()?;
-        thread::spawn(move || {
-            while let Ok(extra) = listener.accept() {
-                drop(extra)
+        loop {
+            let stream = listener.accept()?;
+            let hwnd = HWND(handle as _);
+            let result = display(
+                Connection {
+                    stream,
+                    watch: worker_watch.clone(),
+                },
+                &events,
+                hwnd,
+                mode,
+                measure,
+            );
+            ACTIVE.store(false, Ordering::Relaxed);
+            worker_watch.mark(false);
+            if measure {
+                return result;
             }
-        });
-        let hwnd = HWND(handle as _);
-        display(
-            Connection {
-                stream,
-                watch: worker_watch,
-            },
-            events,
-            hwnd,
-            mode,
-            measure,
-        )
+            match result {
+                Ok(()) => println!("Linux closed the display; waiting for it to connect again."),
+                Err(err) => eprintln!("Display connection ended: {err:#}; waiting for Linux."),
+            }
+            while events.try_recv().is_ok() {}
+        }
     });
     // SAFETY: Only the creating thread pumps messages for this window.
     unsafe {

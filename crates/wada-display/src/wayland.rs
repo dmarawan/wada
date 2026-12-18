@@ -508,12 +508,16 @@ impl Desktop {
             entry.set_scale(1.0);
             config.apply();
             self.state.applied = None;
-            self.wait("the output configuration", |s| s.applied.is_some())?;
+            // Hyprland can apply a mode without sending Succeeded right
+            // away, so the output's own size decides. Failed still counts.
+            let size = (m.width as i32, m.height as i32);
+            let i = self.output;
+            self.wait("the new output size", |s| {
+                s.outputs[i].size == size || s.applied.is_some_and(|ok| !ok)
+            })?;
             config.destroy();
-            if self.state.applied == Some(true) {
-                let size = (m.width as i32, m.height as i32);
-                let i = self.output;
-                return self.wait("the new output size", |s| s.outputs[i].size == size);
+            if self.state.outputs[i].size == size {
+                return Ok(());
             }
         }
         bail!("the compositor refused {}x{}@{}", m.width, m.height, m.hz)
