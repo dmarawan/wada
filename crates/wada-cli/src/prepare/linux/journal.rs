@@ -163,13 +163,24 @@ pub fn lock(root: &Path, create: bool) -> Result<Lock> {
         "{DIR} is writable by other users. Fix its permissions first"
     );
     let file = File::open(&dir)?;
-    // SAFETY: flock on a descriptor this function owns, without blocking.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    // Tests run in threads, and a test that spawns a process forks them
+    // all: the child shares this descriptor until it execs, so a lock just
+    // dropped can still be held for a moment. wada prepare itself has one
+    // thread, and spawn returns only after the child has exec'd.
+    let attempts = if cfg!(test) { 200 } else { 1 };
+    for attempt in 1..=attempts {
+        // SAFETY: flock on a descriptor this function owns, without blocking.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
         let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::WouldBlock {
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(err).context("locking /var/lib/wada");
+        }
+        if attempt == attempts {
             bail!("another wada prepare is running");
         }
-        return Err(err).context("locking /var/lib/wada");
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     Ok(Lock {
         _dir: file,
