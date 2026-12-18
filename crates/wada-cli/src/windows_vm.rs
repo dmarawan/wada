@@ -1,7 +1,8 @@
 //! `wada enroll` and `wada start` on a Windows host: boot the Linux of
 //! this dual boot in VMware Workstation, from its own partitions on the disk
 //! Windows shares with it. Everything else on that disk stays out of the
-//! VM's reach. See docs/design/windows-host-vmware.md.
+//! VM's reach. See docs/design/windows-host-vmware.md. With `--hyperv`,
+//! Hyper-V instead: see [`hyperv`].
 
 use std::fs;
 use std::io::{self, BufRead, Write};
@@ -21,6 +22,8 @@ use wada_core::host::vmware::{self, Network, Settings};
 use wada_core::host::windows::{self as win, DiskIdentity, FoundDisk};
 
 use crate::vm::{EnrollOptions, StartOptions};
+
+mod hyperv;
 
 const ELEVATED: &str = "run from an elevated administrator terminal";
 /// The folder ACL: owned by Administrators, full control for SYSTEM and
@@ -43,6 +46,20 @@ struct Enrollment {
     cpus: u8,
     /// "internet" or "none".
     network: String,
+    #[serde(default)]
+    backend: Backend,
+    /// Hyper-V only: give the VM a partition of the GPU.
+    #[serde(default)]
+    gpu: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Backend {
+    /// Enrollments from before Hyper-V support have no backend: they are VMware's.
+    #[default]
+    Vmware,
+    Hyperv,
 }
 
 impl Enrollment {
@@ -250,7 +267,8 @@ fn secure(dir: &Path, sddl: &str, folder: bool) -> Result<()> {
 fn protect_tree() -> Result<()> {
     protect(&root()).context(ELEVATED)?;
     protect(&enrolled_dir())?;
-    protect(&root().join("vmware"))
+    protect(&root().join("vmware"))?;
+    protect(&root().join("hyperv"))
 }
 
 fn ask(question: &str) -> Result<String> {
@@ -380,10 +398,14 @@ pub fn enroll(o: EnrollOptions) -> Result<()> {
         None | Some("internet") => "internet",
         Some("none") => "none",
         _ => bail!(
-            "VMware cannot reach services that listen only on this computer's localhost; \
+            "the VM cannot reach services that listen only on this computer's localhost; \
              use --network internet or none"
         ),
     };
+    if o.hyperv {
+        // Hyper-V must be on before anything is asked.
+        hyperv::check()?;
+    }
     let disks: Vec<FoundDisk> = win::list_disks()
         .into_iter()
         .filter(|d| {
@@ -418,6 +440,9 @@ pub fn enroll(o: EnrollOptions) -> Result<()> {
         !record.exists(),
         "this disk is already enrolled as {id}; remove it first with wada enroll --remove {id}"
     );
+    if o.hyperv {
+        return hyperv::enroll(&o, disk, &id, network);
+    }
     let approved: Vec<Guid> = linux_partitions(&disk)
         .iter()
         .map(|p| p.unique_guid)
@@ -432,6 +457,8 @@ pub fn enroll(o: EnrollOptions) -> Result<()> {
             .unwrap_or_else(|| default_memory(host_memory_mib())),
         cpus: o.cpus.unwrap_or_else(default_cpus),
         network: network.to_owned(),
+        backend: Backend::Vmware,
+        gpu: false,
     };
     e.memory_mib = e.memory_mib / 4 * 4;
     vmware::vmx(&e.settings(false)?)?;
@@ -453,11 +480,16 @@ pub fn enroll(o: EnrollOptions) -> Result<()> {
         fs::remove_dir_all(&vm).with_context(|| format!("removing an old {}", vm.display()))?;
     }
     protect_vm(&vm)?;
+    save(&id, &e)
+}
+
+fn save(id: &str, e: &Enrollment) -> Result<()> {
+    let record = enrolled_dir().join(format!("{id}.json"));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&record)?;
-    file.write_all(serde_json::to_string_pretty(&e)?.as_bytes())?;
+    file.write_all(serde_json::to_string_pretty(e)?.as_bytes())?;
     file.sync_all()?;
     println!("Enrolled as {id}. Start it with: wada start");
     Ok(())
@@ -470,6 +502,10 @@ fn remove(id: &str) -> Result<()> {
     );
     let record = enrolled_dir().join(format!("{id}.json"));
     ensure!(record.exists(), "no enrollment {id}");
+    let (_, e) = load(Some(id.to_owned()))?;
+    if e.backend == Backend::Hyperv {
+        hyperv::remove(id)?;
+    }
     let vm = vm_dir(id);
     if fs::symlink_metadata(&vm).is_ok() {
         fs::remove_dir_all(&vm)?;
@@ -687,6 +723,9 @@ enum Outcome {
 fn run(id: Option<String>, o: &StartOptions) -> Result<Outcome> {
     protect_tree()?;
     let (id, e) = load(id)?;
+    if e.backend == Backend::Hyperv {
+        return hyperv::run(&id, &e, o);
+    }
     let exe = find_vmrun()?;
     let identity = e.identity();
     let (disk, locks) = win::check_disk(&identity, &e.partitions)?;
@@ -723,18 +762,12 @@ fn run(id: Option<String>, o: &StartOptions) -> Result<Outcome> {
         e.cpus,
         network_text(&e.network)
     );
-    let same = fs::read_to_string(&confirmed).is_ok_and(|t| t.trim() == fingerprint);
-    if o.quick && same {
-        println!("This is the plan you confirmed before: starting without asking.");
-    } else {
-        if o.quick {
-            println!(
-                "Wada asks because this plan is not one you confirmed before: something \
-                 changed, or this is the first start."
-            );
-        }
-        confirm("Start Linux in VMware? [y/N]")?;
-    }
+    let same = confirm_plan(
+        &confirmed,
+        &fingerprint,
+        o.quick,
+        "Start Linux in VMware? [y/N]",
+    )?;
 
     ignore_ctrl_c();
     // VMware locks and dismounts the exposed partitions' volumes itself
@@ -848,6 +881,24 @@ fn run(id: Option<String>, o: &StartOptions) -> Result<Outcome> {
     Ok(Outcome::Clean)
 }
 
+/// Asks before a start, unless `quick` and the person confirmed this very
+/// plan before. Returns whether they had.
+fn confirm_plan(confirmed: &Path, fingerprint: &str, quick: bool, question: &str) -> Result<bool> {
+    let same = fs::read_to_string(confirmed).is_ok_and(|t| t.trim() == fingerprint);
+    if quick && same {
+        println!("This is the plan you confirmed before: starting without asking.");
+    } else {
+        if quick {
+            println!(
+                "Wada asks because this plan is not one you confirmed before: something \
+                 changed, or this is the first start."
+            );
+        }
+        confirm(question)?;
+    }
+    Ok(same)
+}
+
 /// What the person confirmed: everything Wada writes for the VM and the
 /// disk it is for. Equal fingerprints mean the same plan.
 fn fingerprint(parts: &[&[u8]]) -> String {
@@ -901,7 +952,7 @@ $s = (New-Object -ComObject WScript.Shell).CreateShortcut($path)
 $s.TargetPath = $env:WADA_LNK_TARGET
 $s.Arguments = $env:WADA_LNK_ARGS
 $s.WorkingDirectory = Split-Path -Parent $env:WADA_LNK_TARGET
-$s.Description = 'Start Linux in VMware with Wada'
+$s.Description = 'Start Linux with Wada'
 if ($env:WADA_LNK_ICON) { $s.IconLocation = "$env:WADA_LNK_ICON,0" }
 $s.Save()
 $path
@@ -931,10 +982,17 @@ pub fn shortcut(id: Option<String>, full_screen: bool) -> Result<()> {
     if full_screen {
         args.push_str(" --full-screen");
     }
-    let icon = find_vmrun()
-        .map(|vmrun| vmrun.with_file_name("vmware.exe"))
-        .ok()
-        .filter(|ui| ui.is_file());
+    let (_, e) = load(Some(id.clone()))?;
+    let icon = if e.backend == Backend::Hyperv {
+        std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join(r"System32\vmconnect.exe"))
+            .filter(|ui| ui.is_file())
+    } else {
+        find_vmrun()
+            .map(|vmrun| vmrun.with_file_name("vmware.exe"))
+            .ok()
+            .filter(|ui| ui.is_file())
+    };
     let system = std::env::var_os("SystemRoot").context("SystemRoot is not set")?;
     let powershell = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = Command::new(powershell);
@@ -1052,9 +1110,21 @@ mod tests {
             memory_mib: 8192,
             cpus: 4,
             network: "internet".into(),
+            backend: Backend::Hyperv,
+            gpu: true,
         };
         let text = serde_json::to_string(&e).unwrap();
+        assert!(text.contains(r#""backend":"hyperv""#));
         assert_eq!(serde_json::from_str::<Enrollment>(&text).unwrap(), e);
         assert_eq!(e.settings(false).unwrap().network, Network::Nat);
+    }
+
+    #[test]
+    fn enrollments_from_before_hyper_v_are_vmware() {
+        let old = r#"{"disk_guid":"0fc63daf-8483-4772-8e79-3d69d8477de4","bytes":1,
+            "serial":null,"partitions":[],"memory_mib":2048,"cpus":1,"network":"none"}"#;
+        let e: Enrollment = serde_json::from_str(old).unwrap();
+        assert_eq!(e.backend, Backend::Vmware);
+        assert!(!e.gpu);
     }
 }

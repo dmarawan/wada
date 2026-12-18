@@ -21,7 +21,7 @@ pub struct StartOptions {
     /// usual when anything changed. For the desktop shortcut. Windows host only.
     #[arg(long)]
     pub quick: bool,
-    /// Open VMware full screen. Windows host only.
+    /// Open VMware full screen (Hyper-V's window has its own button). Windows host only.
     #[arg(long)]
     pub full_screen: bool,
 }
@@ -58,6 +58,14 @@ pub struct EnrollOptions {
     /// those too. none: no network adapter.
     #[arg(long, value_parser = ["internet", "internet-and-host", "none"], conflicts_with = "remove")]
     pub network: Option<String>,
+    /// On a Windows host: run Linux in Hyper-V instead of VMware, with a share
+    /// of the GPU. Hyper-V gets the whole disk, so Linux must have a disk of
+    /// its own that Windows does not use.
+    #[arg(long, conflicts_with_all = ["system", "esp", "dedicated", "remove"])]
+    pub hyperv: bool,
+    /// With --hyperv: no share of the GPU.
+    #[arg(long, requires = "hyperv")]
+    pub no_gpu: bool,
     /// Do not ask for confirmation.
     #[arg(long)]
     pub yes: bool,
@@ -281,6 +289,7 @@ mod linux {
             o.disk.is_none(),
             "--disk is for a Windows host; on Linux, name the Windows partition with --system"
         );
+        ensure!(!o.hyperv, "--hyperv is for a Windows host");
         let mut command = Command::new(SERVICE);
         if let Some(id) = &o.remove {
             command.args(["--unenroll", id]);

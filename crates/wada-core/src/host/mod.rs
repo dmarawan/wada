@@ -22,6 +22,8 @@ pub mod windows_virt;
 
 // Used by the Windows scanner; built everywhere so Linux CI tests them too.
 #[cfg_attr(not(windows), allow(dead_code))]
+pub mod hyperv;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod sector_reader;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod vmware;
