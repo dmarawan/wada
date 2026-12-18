@@ -102,7 +102,7 @@ fn bench(mode: Mode) -> Result<()> {
                     }
                 }
                 std::hint::black_box(&image);
-                if frame.sequence > 2 * grid::PHASE {
+                if frame.sequence > 2 * crate::PHASE {
                     v.send(&mut rx, &Message::Close)?;
                     break;
                 }

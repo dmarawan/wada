@@ -1,5 +1,4 @@
 use super::*;
-#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 
 #[test]
@@ -17,7 +16,6 @@ fn damage_includes_the_turn_between_samples() {
 
 // Independent full raster. This doesn't use the capture, damage, grid
 // cache or square positioning functions.
-#[cfg(unix)]
 fn reference(m: Mode, t: u64) -> Vec<u8> {
     let mut image = Vec::new();
     let bounce = |n: i64, span: i64| span - ((n % (2 * span)) - span).abs();
@@ -44,8 +42,18 @@ fn reference(m: Mode, t: u64) -> Vec<u8> {
 }
 
 #[test]
-#[cfg(unix)]
 fn every_frame_matches_full_render_across_stalls_refresh_and_resize() {
+    compare(320, 200);
+}
+
+#[test]
+#[ignore = "full-size raster comparison, run in release mode"]
+fn full_size_reference() {
+    compare(1280, 720);
+    compare(1920, 1080);
+}
+
+fn compare(width: u32, height: u32) {
     let (mut rx, tx) = UnixStream::pair().unwrap();
     let worker = std::thread::spawn(move || {
         let mut tick = 0;
@@ -56,13 +64,13 @@ fn every_frame_matches_full_render_across_stalls_refresh_and_resize() {
     });
     let mut v = Session::new(Side::Viewer);
     let mut m = Mode {
-        width: 320,
-        height: 200,
+        width,
+        height,
         hz: 60,
     };
     v.send(&mut rx, &Message::Hello(m)).unwrap();
     assert_eq!(v.receive(&mut rx).unwrap(), Message::Ready(m));
-    let mut image = vec![0; 320 * 200 * 4];
+    let mut image = vec![0; (width * height * 4) as usize];
     for i in 1..=PHASE + 8 {
         let Message::Frame(f) = v.receive(&mut rx).unwrap() else {
             panic!()
@@ -71,7 +79,7 @@ fn every_frame_matches_full_render_across_stalls_refresh_and_resize() {
             assert_ne!(f.base, 0);
             assert!(f.pixels.len() < image.len());
         }
-        if i == PHASE + 3 || i == PHASE + 6 {
+        if i == PHASE + 3 || i == PHASE + 5 || i == PHASE + 6 {
             assert_eq!(f.base, 0);
         }
         let mut data = f.pixels.as_slice();
@@ -91,6 +99,12 @@ fn every_frame_matches_full_render_across_stalls_refresh_and_resize() {
         }
         if i == PHASE + 2 {
             v.send(&mut rx, &Message::Refresh(f.sequence)).unwrap();
+            continue;
+        }
+        if i == PHASE + 4 {
+            v.send(&mut rx, &Message::Visibility(false)).unwrap();
+            v.send(&mut rx, &Message::Refresh(f.sequence)).unwrap();
+            v.send(&mut rx, &Message::Visibility(true)).unwrap();
             continue;
         }
         if i == PHASE + 5 {

@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::time::Instant;
 use wada_core::display::{Frame, Message, Mode, Rect, Session, Side};
 
-pub const PHASE: u64 = 120;
+use crate::PHASE;
 const EDGE: u32 = 48;
 
 fn square(m: Mode, tick: u64) -> Rect {
@@ -123,19 +123,7 @@ pub fn serve(
                 _ => bail!("unexpected display control"),
             }
         }
-        if sequence == PHASE || sequence == 2 * PHASE {
-            let secs = start.elapsed().as_secs_f64();
-            let kind = if sequence == PHASE { "full" } else { "damage" };
-            println!(
-                "{}x{} {kind}: {PHASE} frames, {bytes} pixel bytes in {secs:.3}s, {:.2} MB/s, {:.1} fps",
-                mode.width,
-                mode.height,
-                bytes as f64 / secs / 1e6,
-                PHASE as f64 / secs
-            );
-            start = Instant::now();
-            bytes = 0;
-        }
+        crate::report(mode, sequence, &mut bytes, &mut start);
         if let Some(m) = pending.take() {
             session.send(&mut stream, &Message::Configured(m))?;
             mode = m;

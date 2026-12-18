@@ -14,8 +14,11 @@ use wada_core::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Direct3D::*,
+        Foundation::{D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::{
+            Direct3D::*,
+            Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET},
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
@@ -133,11 +136,31 @@ impl Write for Connection {
     }
 }
 
-fn display(mut stream: Connection, hwnd: HWND, mode: Mode, mut graphics: Graphics) -> Result<()> {
+fn device(hwnd: HWND) -> Result<Graphics> {
+    Graphics::new(hwnd, D3D_DRIVER_TYPE_HARDWARE).or_else(|err| {
+        eprintln!("Hardware presenter unavailable ({err}), using WARP");
+        Graphics::new(hwnd, D3D_DRIVER_TYPE_WARP)
+    })
+}
+
+fn device_lost(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<windows::core::Error>().is_some_and(|e| {
+        matches!(
+            e.code(),
+            D2DERR_RECREATE_TARGET | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET
+        )
+    })
+}
+
+fn display(mut stream: Connection, hwnd: HWND, mode: Mode, measure: bool) -> Result<()> {
+    let mut graphics = device(hwnd)?;
+    let mut recovering = false;
     let mut v = Session::new(Side::Viewer);
     v.send(&mut stream, &Message::Hello(mode))?;
     let mut previous = size(hwnd)?;
     let mut changed = None;
+    let mut start = Instant::now();
+    let mut bytes = 0;
     loop {
         // There is no deadline on the first byte of an idle frame.
         if v.mode().is_some() {
@@ -145,7 +168,11 @@ fn display(mut stream: Connection, hwnd: HWND, mode: Mode, mut graphics: Graphic
         }
         let frame = match v.receive(&mut stream)? {
             Message::Close => return Ok(()),
-            Message::Ready(_) | Message::Configured(_) => continue,
+            Message::Ready(_) | Message::Configured(_) => {
+                start = Instant::now();
+                bytes = 0;
+                continue;
+            }
             Message::Frame(f) => f,
             _ => anyhow::bail!("unexpected viewer message"),
         };
@@ -161,11 +188,49 @@ fn display(mut stream: Connection, hwnd: HWND, mode: Mode, mut graphics: Graphic
             v.send(&mut stream, &Message::Visibility(true))?;
             continue;
         };
-        if !graphics.upload(mode, &frame)? {
-            v.send(&mut stream, &Message::Refresh(frame.sequence))?;
+        let presented = graphics.upload(mode, &frame).and_then(|valid| {
+            if valid {
+                graphics.present(w, h)?;
+            }
+            Ok(valid)
+        });
+        match presented {
+            Ok(true) => recovering = false,
+            Ok(false) => {
+                v.send(&mut stream, &Message::Refresh(frame.sequence))?;
+                continue;
+            }
+            Err(err) if !recovering && device_lost(&err) => {
+                // Only one flip swapchain can own this HWND. Drop the old
+                // device first, then obtain a fresh base before the next flip.
+                drop(graphics);
+                graphics = device(hwnd)?;
+                recovering = true;
+                v.send(&mut stream, &Message::Refresh(frame.sequence))?;
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+        if measure {
+            bytes += frame.pixels.len();
+            crate::report(mode, frame.sequence, &mut bytes, &mut start);
+            if frame.sequence == 2 * crate::PHASE {
+                if mode.height == 1080 {
+                    v.send(&mut stream, &Message::Close)?;
+                    return Ok(());
+                }
+                v.send(
+                    &mut stream,
+                    &Message::Resize(Mode {
+                        width: 1920,
+                        height: 1080,
+                        hz: 60,
+                    }),
+                )?;
+            }
+            v.send(&mut stream, &Message::Ack(frame.sequence))?;
             continue;
         }
-        graphics.present(w, h)?;
         // Send resize before returning credit so there is no race with
         // another old-generation frame. Keep scaling during live sizing.
         if previous != Some((w, h)) {
@@ -189,13 +254,15 @@ pub fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let vm: Guid = args
         .next()
-        .context("usage: wada-display <VM-ID> [720|1080]")?
+        .context("usage: wada-display <VM-ID> [720|1080|measure]")?
         .parse()?;
     ensure!(!vm.is_zero(), "specify an exact VM ID");
-    let (width, height) = match args.next().as_deref() {
-        None | Some("720") => (1280, 720),
+    let option = args.next();
+    let measure = option.as_deref() == Some("measure");
+    let (width, height) = match option.as_deref() {
+        None | Some("720" | "measure") => (1280, 720),
         Some("1080") => (1920, 1080),
-        _ => anyhow::bail!("expected 720 or 1080"),
+        _ => anyhow::bail!("expected 720, 1080 or measure"),
     };
     let mode = Mode {
         width,
@@ -216,8 +283,6 @@ pub fn run() -> Result<()> {
             }
         });
         let hwnd = HWND(handle as _);
-        let graphics = Graphics::new(hwnd, D3D_DRIVER_TYPE_HARDWARE)
-            .or_else(|_| Graphics::new(hwnd, D3D_DRIVER_TYPE_WARP))?;
         display(
             Connection {
                 stream,
@@ -225,7 +290,7 @@ pub fn run() -> Result<()> {
             },
             hwnd,
             mode,
-            graphics,
+            measure,
         )
     });
     // SAFETY: Only the creating thread pumps messages for this window.

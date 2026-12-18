@@ -264,3 +264,69 @@ fn hidden_frames_and_counter_exhaustion() {
     g.requested = Some(M);
     assert!(g.send(&mut vec![], &Message::Configured(M)).is_err());
 }
+
+#[test]
+fn rejects_wrong_control_lengths_before_body_and_fragmented_reads_work() {
+    for (kind, expected) in [
+        (1, 12),
+        (2, 12),
+        (4, 8),
+        (5, 12),
+        (6, 12),
+        (7, 1),
+        (8, 8),
+        (14, 0),
+    ] {
+        for length in [expected + 1, 257, u32::MAX] {
+            let mut h = [0u8; 16];
+            h[0] = 1;
+            h[2] = kind;
+            h[4..8].copy_from_slice(&length.to_le_bytes());
+            assert!(matches!(
+                wire::header(&mut &h[..]),
+                Err(Invalid("payload length"))
+            ));
+        }
+    }
+    struct Fragmented<'a>(&'a [u8]);
+    impl Read for Fragmented<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(3);
+            self.0.read(&mut buf[..n])
+        }
+    }
+    let (mut v, mut g) = pair();
+    let mut bytes = encode(&mut g, &full(1));
+    assert_eq!(v.receive(&mut Fragmented(&bytes)).unwrap(), full(1));
+    exchange(&mut v, &mut g, Message::Ack(1));
+    // A late full frame cannot reset sequence history.
+    reject(&v, &bytes);
+    bytes[16..24].copy_from_slice(&2u64.to_le_bytes());
+    assert_eq!(v.receive(&mut Fragmented(&bytes)).unwrap(), full(2));
+}
+
+#[test]
+fn accepts_exactly_sixty_four_adjacent_rectangles_and_rejects_a_sixty_fifth() {
+    let (mut v, mut g) = pair();
+    exchange(&mut g, &mut v, full(1));
+    exchange(&mut v, &mut g, Message::Ack(1));
+    let strips = |n: u32| {
+        Message::Frame(Frame {
+            sequence: 2,
+            base: 1,
+            rects: (0..n)
+                .map(|x| Rect {
+                    x,
+                    y: 0,
+                    width: 1,
+                    height: 200,
+                })
+                .collect(),
+            pixels: vec![255; n as usize * 200 * 4],
+        })
+    };
+    for n in [0, 65] {
+        assert!(g.send(&mut vec![], &strips(n)).is_err());
+    }
+    exchange(&mut g, &mut v, strips(64));
+}
