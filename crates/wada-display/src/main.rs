@@ -32,6 +32,8 @@ mod keymap;
 mod linux;
 #[cfg(windows)]
 mod viewer;
+#[cfg(target_os = "linux")]
+mod wayland;
 
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]

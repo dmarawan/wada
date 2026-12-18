@@ -1,0 +1,16 @@
+# Serves this Hyprland session to the Wada display window on Windows.
+# Enable once with: systemctl --user enable --now wada-display
+# It only starts inside Hyper-V, so booting this Linux natively is unchanged.
+[Unit]
+Description=Wada display for Hyprland under Hyper-V
+ConditionVirtualization=microsoft
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/wada-display session
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

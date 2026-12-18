@@ -6,7 +6,8 @@ arch=('x86_64')
 url='https://github.com/dmarawan/wada'
 license=('unknown')
 depends=('gcc-libs' 'glibc')
-optdepends=('mkinitcpio: to boot this Linux under Hyper-V from a disk shared with Windows')
+optdepends=('mkinitcpio: to boot this Linux under Hyper-V from a disk shared with Windows'
+            'libxkbcommon: xkbcli, to type in the Wada display window with your layout')
 makedepends=('cargo')
 provides=('wada-guest')
 conflicts=('wada-guest')
@@ -35,7 +36,7 @@ prepare() {
 build() {
     cd "$_root"
     export CARGO_TARGET_DIR="$srcdir/target"
-    cargo build --frozen --release -p wada-cli
+    cargo build --frozen --release -p wada-cli -p wada-display
     cargo build --frozen --release -p wada-guest --target "$_musl"
 }
 
@@ -48,6 +49,8 @@ check() {
 
 package() {
     install -Dm755 "$srcdir/target/release/wada" "$pkgdir/usr/bin/wada"
+    install -Dm755 "$srcdir/target/release/wada-display" "$pkgdir/usr/bin/wada-display"
+    install -Dm644 "$_root/packaging/systemd/wada-display.service" "$pkgdir/usr/lib/systemd/user/wada-display.service"
     install -Dm755 "$srcdir/target/$_musl/release/wada-guest" "$pkgdir/usr/bin/wada-guest"
     install -Dm644 "$_root/packaging/mkinitcpio/wada-nbd/install" "$pkgdir/usr/lib/initcpio/install/wada-nbd"
     install -Dm644 "$_root/packaging/mkinitcpio/wada-nbd/run" "$pkgdir/usr/lib/initcpio/hooks/wada-nbd"

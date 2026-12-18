@@ -116,6 +116,13 @@ function Set-WadaVm {
         $key = Join-Path $ServiceKeys $env:WADA_HV_SERVICE
         New-Item -Path $key -Force | Out-Null
         Set-ItemProperty -Path $key -Name ElementName -Value "Wada disk for $($env:WADA_HV_NAME)"
+        # One display service for every enrollment. The viewer still takes
+        # connections only from the VM it was started for.
+        if ($env:WADA_HV_DISPLAY) {
+            $key = Join-Path $ServiceKeys $env:WADA_HV_DISPLAY
+            New-Item -Path $key -Force | Out-Null
+            Set-ItemProperty -Path $key -Name ElementName -Value 'Wada display'
+        }
     }
     if ($env:WADA_HV_TRANSFER) {
         Add-VMHardDiskDrive -VM $vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 2 -Path $env:WADA_HV_TRANSFER

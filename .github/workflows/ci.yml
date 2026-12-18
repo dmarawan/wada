@@ -630,6 +630,26 @@ jobs:
           sudo setfacl -m "u:$USER:rw" /dev/vhost-vsock
           WADA_GUEST_FIXTURE="$RUNNER_TEMP/arch" cargo test --locked -p wada-guest --test vsock -- --ignored --exact arch_guest --nocapture
 
+  display-wayland:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Serve a headless sway output through the guest side
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sway libxkbcommon-tools
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+            sway -c /dev/null > "$RUNNER_TEMP/sway.log" 2>&1 &
+          for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break; sleep 0.2; done
+          WAYLAND_DISPLAY=wayland-1 WADA_TEST_OUTPUT=HEADLESS-1 \
+            cargo test --locked -p wada-display compositor_round_trip -- --ignored --nocapture
+      - if: failure()
+        run: cat "$RUNNER_TEMP/sway.log"
+
   display-image:
     runs-on: ubuntu-latest
     timeout-minutes: 12

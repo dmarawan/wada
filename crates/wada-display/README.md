@@ -6,6 +6,32 @@ keyboard and mouse input it receives. It has no Hyprland, disk, VM
 management or enrollment commands. The two ends use
 the same [protocol state machine](../wada-core/src/display.rs).
 
+## Using it with Hyprland
+
+This is the first working version. Hyprland still composites on the CPU,
+but the window has any size up to 1920×1080 at up to 60 Hz, and
+only changed areas cross to Windows.
+
+1. On Windows: `wada start <id> --display`. Wada registers the display
+   service and opens the Wada display window next to Hyper-V's own
+   window. `wada-display.exe` must sit next to `wada.exe`.
+2. In Linux, once you are logged in to Hyprland, enable the service once:
+
+   ```sh
+   systemctl --user enable --now wada-display
+   ```
+
+   It only runs inside Hyper-V. It adds a headless Hyprland output named
+   `WADA-1`, copies it with wlr-screencopy and types and clicks through
+   virtual input devices with your Hyprland keyboard layout. You can
+   also run `wada-display session` in a terminal instead.
+3. Move workspaces to `WADA-1` as with any second monitor.
+
+When the window closes or loses its connection, Linux runs
+`loginctl lock-session`, so the next viewer starts at the lock screen.
+Pass `--no-lock` or `--lock CMD` to change that. CI runs the same guest
+side against a headless sway output.
+
 ## Local checks
 
 On Linux run the tests before measuring.
