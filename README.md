@@ -23,18 +23,18 @@ partition is only ever used by one running system at a time:
 
 ## Try it
 
-Each [release](https://github.com/dmarawan/wada/releases) has a Windows build (`wada.exe` in a
-zip) and an Arch package. Pacman requires a signature for remote packages. Wada's Arch package is
+Each [release](https://github.com/dmarawan/wada/releases) has a Windows build (`wada.exe` and
+`wada-display.exe` in a zip) and an Arch package. Pacman requires a signature for remote packages. Wada's Arch package is
 unsigned. Download it and the checksums into an empty directory, then install
 the local file only after the package is listed as `OK`. The checksum detects
 a damaged download. It does not authenticate the publisher.
 
 ```bash
-release=https://github.com/dmarawan/wada/releases/download/v0.1.1
-curl -fLO "$release/wada-0.1.1-1-x86_64.pkg.tar.zst" &&
+release=https://github.com/dmarawan/wada/releases/download/v0.1.2
+curl -fLO "$release/wada-0.1.2-1-x86_64.pkg.tar.zst" &&
 curl -fLO "$release/SHA256SUMS" &&
 sha256sum --ignore-missing -c SHA256SUMS &&
-sudo pacman -U ./wada-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U ./wada-0.1.2-1-x86_64.pkg.tar.zst
 ```
 
 Or build it yourself with Rust 1.88 or newer:
@@ -60,7 +60,8 @@ scripts/make-test-image.sh /tmp/dual.img
 |---|---|---|
 | Linux host → Windows guest | Yes | QEMU/KVM, tested on disk images in CI |
 | Windows host → Linux guest | Yes | VMware Workstation, working on a real dual boot |
-| Windows host → Linux guest | Yes | Hyper-V with a share of the GPU: written and tested in CI, not yet run on real hardware |
+| Windows host → Linux guest | Yes | Hyper-V from a disk shared with Windows, working on a real dual boot; the GPU share is untested |
+| Wada display window (Hyper-V) | — | First version, tested in CI against headless sway, not yet against Hyprland; see [wada-display](crates/wada-display/README.md) |
 
 ## Contributing
 
