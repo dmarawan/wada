@@ -89,6 +89,55 @@ pub fn admit(
     Ok(locks)
 }
 
+/// Why Hyper-V may not have a whole disk.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum WholeDiskError {
+    #[error("this disk holds the running Windows or its boot partition")]
+    SystemDisk,
+    #[error(
+        "Windows uses this disk: {volume} is mounted at {path}; remove its drive letter or mount point in Disk Management first"
+    )]
+    Mounted { volume: String, path: String },
+    #[error("{volume} spans this disk and another; taking this disk away would break it")]
+    Spanned { volume: String },
+}
+
+/// Whether Hyper-V may have all of disk `disk`, which Windows must take
+/// offline for that: no volume of the running Windows, none with a drive
+/// letter or mount path (a page file needs one), and none that also lives
+/// on another disk. Returns the disk's volumes, which Wada locks before it
+/// takes the disk offline: a lock fails while anything has a volume open.
+pub fn admit_whole(
+    disk: u32,
+    volumes: &[Volume],
+    system: &[String],
+) -> Result<Vec<String>, WholeDiskError> {
+    let mut on_disk = Vec::new();
+    for v in volumes {
+        if !v.extents.iter().any(|e| e.disk_number == disk) {
+            continue;
+        }
+        if system.iter().any(|s| s.eq_ignore_ascii_case(&v.name)) {
+            return Err(WholeDiskError::SystemDisk);
+        }
+        on_disk.push(v);
+    }
+    for v in &on_disk {
+        if let Some(path) = v.mount_paths.first() {
+            return Err(WholeDiskError::Mounted {
+                volume: v.name.clone(),
+                path: path.clone(),
+            });
+        }
+        if v.extents.iter().any(|e| e.disk_number != disk) {
+            return Err(WholeDiskError::Spanned {
+                volume: v.name.clone(),
+            });
+        }
+    }
+    Ok(on_disk.iter().map(|v| v.name.clone()).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +279,46 @@ mod tests {
         assert_eq!(
             admit(1, &t, &[guid(3)], &v, &upper),
             Err(AdmitError::SystemDisk)
+        );
+    }
+
+    #[test]
+    fn hyper_v_gets_a_disk_only_windows_does_not_use() {
+        let v = persons_volumes();
+        // The person's layout: D: and E: share the disk with Linux.
+        assert_eq!(
+            admit_whole(0, &v, &system()),
+            Err(WholeDiskError::Mounted {
+                volume: r"\\?\Volume{d}\".into(),
+                path: r"D:\".into()
+            })
+        );
+        assert_eq!(
+            admit_whole(1, &v, &system()),
+            Err(WholeDiskError::SystemDisk)
+        );
+        // Linux alone on disk 2: its ESP's volume is locked, nothing else.
+        let alone = vec![
+            volume("c", 1, 3, &[r"C:\"]),
+            volume("sys", 1, 1, &[]),
+            volume("esp", 2, 1, &[]),
+        ];
+        assert_eq!(
+            admit_whole(2, &alone, &system()),
+            Ok(vec![r"\\?\Volume{esp}\".to_owned()])
+        );
+        assert_eq!(admit_whole(3, &alone, &system()), Ok(vec![]));
+        let mut spanned = alone.clone();
+        let extra = spanned[2].extents[0];
+        spanned[2].extents.push(Extent {
+            disk_number: 3,
+            ..extra
+        });
+        assert_eq!(
+            admit_whole(2, &spanned, &system()),
+            Err(WholeDiskError::Spanned {
+                volume: r"\\?\Volume{esp}\".into()
+            })
         );
     }
 }

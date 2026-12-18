@@ -1,9 +1,10 @@
 //! Windows host: disks from `\\.\PhysicalDriveN`, usage from the volumes
 //! Windows has.
 //!
-//! Disks are opened for reading only (`GENERIC_READ`), never for writing. Disk
-//! and volume queries use handles opened with no access rights at all, which
-//! is enough for the IOCTLs used here.
+//! Disks are opened for reading only (`GENERIC_READ`), never for writing,
+//! except by [`set_disk_offline`], which needs write access for the
+//! attribute and writes no data. Disk and volume queries use handles opened
+//! with no access rights at all, which is enough for the IOCTLs used here.
 //!
 //! The logic that does not need Windows lives in `windows_data.rs` and
 //! `sector_reader.rs`, so it is tested on Linux too.
@@ -28,17 +29,19 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    DISK_EXTENT, DISK_GEOMETRY, DISK_GEOMETRY_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
-    StorageAccessAlignmentProperty, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    DISK_ATTRIBUTE_OFFLINE, DISK_ATTRIBUTE_READ_ONLY, DISK_EXTENT, DISK_GEOMETRY, DISK_GEOMETRY_EX,
+    FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, GET_DISK_ATTRIBUTES, IOCTL_DISK_GET_DISK_ATTRIBUTES,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_SET_DISK_ATTRIBUTES, IOCTL_STORAGE_QUERY_PROPERTY,
+    PropertyStandardQuery, SET_DISK_ATTRIBUTES, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty,
+    StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
 use super::sector_reader::SectorReader;
 use super::windows_admit;
-pub use super::windows_admit::{AdmitError, Lock};
+pub use super::windows_admit::{AdmitError, Lock, WholeDiskError};
 use super::windows_data::{
     self as data, Volume, apply_volumes, from_wide, locate_volume, parse_device_model,
     parse_disk_extents, parse_geometry, parse_physical_sector, parse_serial, split_multi_sz,
@@ -688,6 +691,68 @@ pub fn read_metadata(disk: &FoundDisk) -> io::Result<(Vec<u8>, Vec<u8>)> {
 /// Whether the disk still has the same number, size and GPT.
 pub fn unchanged(disk: &FoundDisk) -> io::Result<bool> {
     Ok(read_disk(disk.number)?.as_ref() == Some(disk))
+}
+
+// A whole disk for Hyper-V. See docs/design/windows-host-hyperv.md.
+
+/// Finds the enrolled disk and checks that Hyper-V may have all of it,
+/// changing nothing. Returns the disk and its volumes, which must be locked
+/// before it goes offline.
+pub fn check_whole_disk(id: &DiskIdentity) -> io::Result<(FoundDisk, Vec<String>)> {
+    let disk = find_disk(id)?;
+    let volumes = list_volumes()?;
+    let system = system_volume_names(&volumes)?;
+    let lock =
+        windows_admit::admit_whole(disk.number, &volumes, &system).map_err(io::Error::other)?;
+    if disk_attributes(disk.number)? & DISK_ATTRIBUTE_READ_ONLY != 0 {
+        return Err(io::Error::other(
+            "Windows has this disk read-only; clear that in diskpart (attributes disk clear readonly) first",
+        ));
+    }
+    Ok((disk, lock))
+}
+
+fn disk_attributes(number: u32) -> io::Result<u64> {
+    let device = open_device(&format!(r"\\.\PhysicalDrive{number}"), Access::QueryOnly)?;
+    let bytes = query(
+        &device,
+        IOCTL_DISK_GET_DISK_ATTRIBUTES,
+        None::<&()>,
+        size_of::<GET_DISK_ATTRIBUTES>(),
+    )?;
+    let at = offset_of!(GET_DISK_ATTRIBUTES, Attributes);
+    bytes
+        .get(at..at + 8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .ok_or_else(|| io::Error::other("the disk reported no attributes"))
+}
+
+/// Whether Windows has disk `number` offline: no volumes, so nothing on
+/// Windows' side can use it.
+pub fn disk_offline(number: u32) -> io::Result<bool> {
+    Ok(disk_attributes(number)? & DISK_ATTRIBUTE_OFFLINE != 0)
+}
+
+/// Takes disk `number` offline or brings it back online. Not persistent: if
+/// Windows restarts first, the disk comes back online by itself. Changes
+/// Windows' state for the disk, nothing on it. Its volumes must be locked
+/// and dismounted before it goes offline.
+pub fn set_disk_offline(number: u32, offline: bool) -> io::Result<()> {
+    let device = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!(r"\\.\PhysicalDrive{number}"))?;
+    let request = SET_DISK_ATTRIBUTES {
+        Version: size_of::<SET_DISK_ATTRIBUTES>() as u32,
+        Persist: 0,
+        Reserved1: [0; 3],
+        Attributes: if offline { DISK_ATTRIBUTE_OFFLINE } else { 0 },
+        AttributesMask: DISK_ATTRIBUTE_OFFLINE,
+        Reserved2: [0; 4],
+    };
+    query(&device, IOCTL_DISK_SET_DISK_ATTRIBUTES, Some(&request), 0)?;
+    Ok(())
 }
 
 pub mod firmware;

@@ -339,11 +339,23 @@ jobs:
 
   # What Windows enforces on a disk shared with a Linux guest, on a
   # throwaway VHDX: raw writes into mounted NTFS volumes refused, Linux
-  # partitions writable, the ESP lockable. Never touches a real disk.
+  # partitions writable, the ESP lockable. Then the Hyper-V start flow on
+  # another throwaway VHDX, with a stand-in for Hyper-V. Never touches a
+  # real disk.
   windows-disk-access:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Parse every PowerShell script
+        shell: powershell
+        run: |
+          $bad = 0
+          Get-ChildItem scripts, crates -Recurse -Filter *.ps1 | ForEach-Object {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+            foreach ($e in $errors) { "$($_.Name):$($e.Extent.StartLineNumber): $($e.Message)"; $bad++ }
+          }
+          if ($bad) { exit 1 }
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Wada and its admission test before attaching the VHDX
         run: |
@@ -352,6 +364,9 @@ jobs:
       - name: Probe raw access to a VHDX laid out like a shared data disk
         shell: pwsh
         run: ./scripts/test-windows-disk-access.ps1
+      - name: Hyper-V start flow on a VHDX laid out like a disk of Linux's own
+        shell: pwsh
+        run: ./scripts/test-windows-hyperv.ps1
       - name: Probe which ESP volume states let another process write it (informational)
         if: always()
         continue-on-error: true
