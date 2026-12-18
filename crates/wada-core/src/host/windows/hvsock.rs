@@ -1,6 +1,6 @@
 //! Hyper-V sockets on the host: the guest's vsock connection to
-//! host CID 2 arrives here. The listener is bound to one VM, so no other
-//! VM or container on this PC can connect.
+//! host CID 2 arrives here. The listener takes connections from one VM
+//! only, so no other VM or container on this PC reaches the disk.
 
 use std::io::{self, Read, Write};
 use std::mem::size_of;
@@ -54,10 +54,16 @@ impl Drop for Socket {
     }
 }
 
-pub struct Listener(Socket);
+pub struct Listener {
+    socket: Socket,
+    vm: GUID,
+}
 
 impl Listener {
-    /// Listens for `service` from the VM `vm` only.
+    /// Listens for `service` and takes connections from the VM `vm` only.
+    // Windows refuses to bind to a VM's id while that VM is off (error
+    // 10049), and the VM must not boot before Wada listens. So bind to every
+    // VM and turn away any connection that is not from `vm`.
     pub fn bind(vm: Guid, service: Guid) -> io::Result<Listener> {
         startup()?;
         // SAFETY: plain arguments.
@@ -65,37 +71,71 @@ impl Listener {
         if s == INVALID_SOCKET {
             return Err(last_error());
         }
-        let s = Socket(s);
+        let socket = Socket(s);
         let addr = SOCKADDR_HV {
             Family: AF_HYPERV,
             Reserved: 0,
-            VmId: to_guid(vm),
+            // HV_GUID_WILDCARD.
+            VmId: to_guid(Guid::from_fields(0, 0, 0, [0; 8])),
             ServiceId: to_guid(service),
         };
         // SAFETY: `addr` is a SOCKADDR_HV of the given length, alive for the call.
         let bound = unsafe {
             bind(
-                s.0,
+                socket.0,
                 ptr::from_ref(&addr).cast::<SOCKADDR>(),
                 size_of::<SOCKADDR_HV>() as i32,
             )
         };
-        // SAFETY: `s.0` is an open, bound socket.
-        if bound != 0 || unsafe { listen(s.0, 1) } != 0 {
+        // SAFETY: `socket.0` is an open, bound socket.
+        if bound != 0 || unsafe { listen(socket.0, 1) } != 0 {
             return Err(last_error());
         }
-        Ok(Listener(s))
+        Ok(Listener {
+            socket,
+            vm: to_guid(vm),
+        })
     }
 
-    /// Waits for the next connection.
+    /// Waits for the next connection from the VM.
     pub fn accept(&self) -> io::Result<Stream> {
-        // SAFETY: the address is not wanted, so both pointers are null.
-        let s = unsafe { accept(self.0.0, ptr::null_mut(), ptr::null_mut()) };
-        if s == INVALID_SOCKET {
-            return Err(last_error());
+        loop {
+            // SAFETY: an all-zero SOCKADDR_HV is valid; accept fills it in.
+            let mut peer: SOCKADDR_HV = unsafe { std::mem::zeroed() };
+            let mut len = size_of::<SOCKADDR_HV>() as i32;
+            // SAFETY: `peer` is valid for writes of `len` bytes.
+            let s = unsafe {
+                accept(
+                    self.socket.0,
+                    ptr::from_mut(&mut peer).cast::<SOCKADDR>(),
+                    &mut len,
+                )
+            };
+            if s == INVALID_SOCKET {
+                return Err(last_error());
+            }
+            let stream = Stream(Socket(s));
+            if same_guid(&peer.VmId, &self.vm) {
+                return Ok(stream);
+            }
+            eprintln!(
+                "note: turned away a disk connection from another VM ({})",
+                guid_text(&peer.VmId)
+            );
         }
-        Ok(Stream(Socket(s)))
     }
+}
+
+fn same_guid(a: &GUID, b: &GUID) -> bool {
+    (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+}
+
+fn guid_text(g: &GUID) -> String {
+    let d = g.data4;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1, g.data2, g.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    )
 }
 
 pub struct Stream(Socket);
@@ -131,6 +171,25 @@ impl Write for Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_is_known_by_its_vm_id() {
+        let vm = to_guid(Guid::from_fields(
+            0x0d3a_2b1c,
+            0,
+            0x4000,
+            [0x80, 0, 0, 0, 0, 0, 0, 1],
+        ));
+        let other = to_guid(Guid::from_fields(
+            0x0d3a_2b1c,
+            0,
+            0x4000,
+            [0x80, 0, 0, 0, 0, 0, 0, 2],
+        ));
+        assert!(same_guid(&vm, &vm));
+        assert!(!same_guid(&vm, &other));
+        assert_eq!(guid_text(&vm), "0d3a2b1c-0000-4000-8000-000000000001");
+    }
 
     #[test]
     fn guids_keep_their_text_form() {
