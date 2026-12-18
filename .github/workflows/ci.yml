@@ -532,7 +532,7 @@ jobs:
           done
           exit "$failed"
 
-  arch-wada-guest:
+  arch-package:
     runs-on: ubuntu-latest
     container: archlinux:latest
     defaults:
@@ -548,9 +548,10 @@ jobs:
           useradd -m builder
           cp -r . /home/builder/wada
           chown -R builder:builder /home/builder/wada
-          cd /home/builder/wada/packaging/arch/wada-guest
+          cd /home/builder/wada/packaging/arch/wada
           runuser -u builder -- makepkg --noconfirm
-          pacman -U --noconfirm wada-guest-*.pkg.tar.zst
+          pacman -U --noconfirm wada-*.pkg.tar.zst
+          wada --version
       - name: Check that an initramfs with the hook carries the guest
         run: |
           set -euo pipefail

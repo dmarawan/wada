@@ -90,7 +90,7 @@ private copy with a new partition GUID and a new FAT volume ID.
   - Mode B's hook: the same mkinitcpio drop-in puts `wada-nbd` before the
     first of `encrypt`, `lvm2`, `mdadm_udev`, `btrfs`, `resume` and
     `filesystems` (or last), so Linux's disk is attached before anything
-    looks for root. It does so only while the wada-guest package provides
+    looks for root. It does so only while the wada package provides
     the hook (`/usr/lib/initcpio/install/wada-nbd` or `/etc/initcpio/...`)
     and only on a busybox initramfs (`udev`, no `systemd`), which is what
     the hook's run script is for. The check runs each time mkinitcpio
@@ -180,7 +180,6 @@ exists.
 - Not yet checked on Omarchy: that `mkinitcpio -P` refreshes the UKI Limine
   boots (Omarchy installs it with limine-mkinitcpio-hook), and that Hyprland
   starts on `hyperv_drm`.
-- The wada-guest package (the guest NBD program and its hook) is not packaged yet.
 - initramfs-tools with `MODULES=dep` or `list` is refused, not fixed.
 - Only systemd systems, a UTF-8 `/etc/fstab`, and option fields without
   quotes are handled. Units are looked for in `/usr/lib/systemd/system`,

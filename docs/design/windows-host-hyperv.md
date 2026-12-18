@@ -138,7 +138,7 @@ kernel directly.
 - `wada prepare` adds, recorded and undoable: the Hyper-V modules in
   the initramfs (`hv_vmbus`, `hv_storvsc`, `hv_sock`, `hyperv_drm`,
   `hyperv_keyboard`, `hid_hyperv`), mode B's `wada-nbd` hook once the
-  wada-guest package provides it, the transfer-disk unit, and
+  wada package provides it, the transfer-disk unit, and
   `GALLIUM_DRIVER=d3d12` only when `systemd-detect-virt` says `microsoft`.
   `dxgkrnl` comes from the dxgkrnl-dkms package; prepare names it
   when a kernel lacks it. See

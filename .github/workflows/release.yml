@@ -1,0 +1,109 @@
+name: release
+
+# A tag vX.Y.Z publishes a GitHub release with the Arch package and the
+# Windows build. Pull requests that touch the packaging build both without
+# publishing, so a broken package shows up before the tag does.
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/arch/wada/**
+      - packaging/mkinitcpio/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        name: Check that the tag, Cargo and the PKGBUILD agree
+        run: |
+          set -euo pipefail
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          pkgver=$(sed -n 's/^pkgver=//p' packaging/arch/wada/PKGBUILD)
+          if [[ $cargo != "$pkgver" ]]; then
+            echo "Cargo.toml says $cargo but the PKGBUILD says $pkgver"; exit 1
+          fi
+          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$cargo" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match version $cargo"; exit 1
+          fi
+          echo "version=$cargo" >>"$GITHUB_OUTPUT"
+
+  arch:
+    needs: version
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Arch build tools and Rust
+        run: pacman -Syu --noconfirm --needed base-devel rust rust-musl
+      - uses: actions/checkout@v4
+      - name: Build the package as an unprivileged user
+        run: |
+          useradd -m builder
+          cp -r . /home/builder/wada
+          chown -R builder:builder /home/builder/wada
+          cd /home/builder/wada/packaging/arch/wada
+          runuser -u builder -- makepkg --noconfirm
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp wada-*.pkg.tar.zst "$GITHUB_WORKSPACE/dist/"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build wada.exe
+        run: cargo build --release --locked -p wada-cli
+      - name: Zip it with the README
+        shell: pwsh
+        run: |
+          $name = "wada-${{ needs.version.outputs.version }}-windows-x86_64.zip"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path target\release\wada.exe, README.md -DestinationPath "dist\$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [version, arch, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -- * >SHA256SUMS
+          # 0.x releases are early: GitHub marks them as pre-releases.
+          pre=()
+          [[ $VERSION == 0.* ]] && pre=(--prerelease)
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "Wada $VERSION" --generate-notes "${pre[@]}" -- *

@@ -23,7 +23,9 @@ partition is only ever used by one running system at a time:
 
 ## Try it
 
-You need Rust 1.88 or newer.
+Each [release](https://github.com/dmarawan/wada/releases) has a Windows build (`wada.exe` in a
+zip) and an Arch package, installed with `sudo pacman -U` and the package's link. Or build it
+yourself with Rust 1.88 or newer:
 
 ```bash
 cargo build --release

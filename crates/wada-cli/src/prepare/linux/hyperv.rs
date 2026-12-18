@@ -290,7 +290,7 @@ fn mkinitcpio(root: &Path, modules: &[&str], plan: &mut HypervPlan) -> Result<()
         ));
     } else if !installed || !present(root, GUEST)? {
         plan.notes.push(
-            "Linux on a disk shared with Windows boots under Hyper-V once the wada-guest package (wada-guest and its wada-nbd hook) is installed".to_owned(),
+            "Linux on a disk shared with Windows boots under Hyper-V once the wada package (with wada-guest and its wada-nbd hook) is installed".to_owned(),
         );
     }
     if add(
@@ -390,7 +390,7 @@ mod tests {
         assert!(dropin.contains(
             "\nMODULES+=(hv_vmbus? hv_storvsc? hv_sock? hyperv_keyboard? hid_hyperv? hyperv_drm?)\n"
         ));
-        assert!(p.notes.iter().any(|n| n.contains("wada-guest package")));
+        assert!(p.notes.iter().any(|n| n.contains("wada package")));
         assert!(p.notes.iter().any(|n| n.contains("dxgkrnl-dkms")));
 
         // With the package and dxgkrnl, nothing is left to mention.
