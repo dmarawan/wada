@@ -52,6 +52,37 @@ the same. Known gaps: one keyboard layout group, a shared display service
 key that `wada remove` leaves in place, and a viewer that runs with the
 same rights as `wada start`.
 
+## Work plan for GPU composition
+
+Ordered so each step can be checked before the next. Steps 1 and 5 need
+the owner's PC. The rest builds and tests in CI, with llvmpipe standing in
+for the GPU on the same surfaceless EGL path.
+
+1. **GPU partition in the guest.** Enroll with the GPU, then follow
+   [Bring up the guest in layers](hyperv-gpu-p.md#bring-up-the-guest-in-layers).
+   Done when `wada-display gpu-probe` prints a D3D12 renderer and its
+   1080p readback time. It refuses software renderers.
+2. **Aquamarine output backend.** Write an independent backend, not
+   ported code (see licensing below). One virtual output. Its swapchain
+   buffers are GL textures in a surfaceless EGL context, with no GBM. Frame
+   pacing follows the viewer's credit. After each frame, read the
+   damaged rectangles with `glReadPixels` in BGRA into a shared memory
+   ring that `wada-display` sends. The protocol and viewer stay as they
+   are.
+3. **Hyprland renderer without a DRM device.** When the backend has no
+   DRM fd, create the EGL display on the surfaceless platform. Turn off
+   dmabuf, DRM syncobj and direct scanout, and offer wl_shm formats only.
+   Clients that render with GL hand over shm buffers.
+4. **Packaging and CI.** Pin Aquamarine and Hyprland to the owner's
+   0.57.x. Install as separate `wada-hyprland` binaries, so native
+   Hyprland and its packages stay untouched, and start them only under
+   Hyper-V. In CI build in the Arch container and run the compositor on
+   llvmpipe surfaceless against the same round trip test as
+   `compositor_round_trip`.
+5. **Owner trial.** The measurements in the review gates below.
+
+Input keeps the virtual keyboard and pointer from `wada-display session`.
+
 ## What carries over from hyprland-wsl
 
 The [source review](hyperv-gpu-p.md#what-the-wsl-implementation-changes)

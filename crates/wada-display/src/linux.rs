@@ -226,7 +226,8 @@ pub fn run() -> Result<()> {
             }
             Ok(())
         }
+        Some("gpu-probe") => crate::gpu::run_cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("session") => session(&std::env::args().skip(2).collect::<Vec<_>>()),
-        _ => bail!("usage: wada-display session [options] | send [pauses] | bench"),
+        _ => bail!("usage: wada-display session [options] | gpu-probe | send [pauses] | bench"),
     }
 }

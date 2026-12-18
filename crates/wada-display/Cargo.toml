@@ -11,6 +11,8 @@ anyhow.workspace = true
 wada-core.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+glow = "0.18"
+khronos-egl = { version = "6", features = ["dynamic"] }
 libc = "0.2"
 serde_json.workspace = true
 wayland-client = "0.31"
