@@ -45,6 +45,7 @@ fn consent() -> Consent {
         esp_slot: 1,
         memory_mib: 4096,
         vcpus: 2,
+        network: Default::default(),
         metadata_sha256: ["head".into(), "tail".into()],
     };
     Consent::new(

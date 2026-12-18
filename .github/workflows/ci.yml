@@ -84,8 +84,26 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-system-modules-spice ovmf swtpm mtools clang lld
+          sudo apt-get install -y passt
+          # T46 needs passt from 2025-04-15 or later (loopback resolver with --no-map-gw).
+          test "$(dpkg-query -W -f '${Version}' passt | sed -n 's/^0\.0~git\([0-9]\{8\}\).*/\1/p')" -ge 20250415
       - name: Boot the descriptor-backed image twice without privileges
         run: cargo test --locked -p wada-core --lib host::qemu::tests::boot_ovmf -- --ignored --exact --nocapture
+      - name: Check the guest network under the service unit's sandbox
+        run: |
+          set -eo pipefail
+          sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin wada-vm
+          grep -E '^nameserver' /etc/resolv.conf
+          binary=$(cargo test --locked -p wada-core --lib --no-run --message-format=json |
+            jq -r 'select(.target.name == "wada_core" and .profile.test and .executable != null) | .executable')
+          test -x "$binary"
+          sudo bash scripts/test-guest-network.sh "$binary"
+      - name: Diagnose passt startup without changing host policy
+        if: failure()
+        run: |
+          dpkg-query -W passt
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo journalctl -k --no-pager -g 'apparmor=.*passt' --lines=20 || true
 
   # Builds BCD stores with Windows' own bcdboot on throwaway VHDX files (never
   # on a real disk), records the disks' IDs and bcdedit's and reg's views of
@@ -304,6 +322,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs dmsetup util-linux udev jq qemu-system-x86 qemu-system-modules-spice swtpm ovmf clang lld mtools strace
+          sudo apt-get install -y passt
+          # T46 needs passt from 2025-04-15 or later (loopback resolver with --no-map-gw).
+          test "$(dpkg-query -W -f '${Version}' passt | sed -n 's/^0\.0~git\([0-9]\{8\}\).*/\1/p')" -ge 20250415
           sudo modprobe loop
           sudo modprobe dm_mod
           sudo mkdir -m 0700 /var/lib/wada /var/lib/wada/private /var/lib/wada/vms
@@ -327,7 +348,7 @@ jobs:
         if: failure()
         run: |
           sudo find /var/lib/wada/vms -maxdepth 2 -printf '%M %u:%g %p\n'
-          sudo journalctl -k --no-pager -g 'apparmor=.*swtpm|apparmor=.*wada|apparmor=.*qemu' --lines=20
+          sudo journalctl -k --no-pager -g 'apparmor=.*swtpm|apparmor=.*wada|apparmor=.*qemu|apparmor=.*passt' --lines=20
           sudo grep -nE 'swtpm|/var/lib/|@\{HOME\}|/tmp/' /etc/apparmor.d/*swtpm* || true
 
   arch-ovmf:

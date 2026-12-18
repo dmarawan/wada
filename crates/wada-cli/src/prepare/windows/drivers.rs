@@ -1,5 +1,6 @@
-//! Stage only the two requested packages. SetupAPI owns the Driver Store
-//! and the PnP database, including the matching PCI IDs.
+//! Stage only the requested packages: the two boot-critical drivers and the
+//! display guest tools (T45). SetupAPI owns the Driver Store and the PnP
+//! database, including the matching PCI IDs.
 use std::ffi::OsString;
 use std::fs;
 use std::io;
@@ -15,7 +16,7 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 };
 use windows_sys::Win32::System::SystemInformation::GetWindowsDirectoryW;
 
-use super::super::plan::{Driver, Package};
+use super::super::plan::{Driver, Package, matches_device};
 
 pub fn windows() -> Result<PathBuf> {
     let mut buf = [0; 260];
@@ -96,16 +97,10 @@ pub fn verify(driver: Driver, inf: &Path) -> Result<Package> {
         String::from_utf8_lossy(&bytes).into_owned()
     }
     .to_ascii_lowercase();
-    let (id, class) = match driver {
-        Driver::Viostor => ("1042", "4d36e97b-e325-11ce-bfc1-08002be10318"),
-        Driver::NetKvm => ("1041", "4d36e972-e325-11ce-bfc1-08002be10318"),
-    };
     ensure!(
-        text.contains(class)
-            && text.contains(&format!(r"pci\ven_1af4&dev_{id}"))
-            && text.contains(&format!("{}.sys", driver.name()))
-            && text.contains("ntamd64"),
-        "expected a virtio {driver:?} x64 package for the modern PCI ID"
+        matches_device(driver, &text),
+        "expected a {} x64 package for its PCI ID",
+        driver.description()
     );
     Ok(package)
 }

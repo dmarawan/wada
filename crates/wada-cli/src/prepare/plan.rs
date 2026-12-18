@@ -5,15 +5,78 @@ use serde::{Deserialize, Serialize};
 pub enum Driver {
     Viostor,
     NetKvm,
+    /// virtio-serial, which carries the SPICE agent's clipboard and resizing (T45).
+    VioSerial,
+    /// The QXL display driver, for resolutions that follow the window (T45).
+    Qxl,
 }
 
+/// Guest tools for the desktop display, staged when the media has them.
+pub const GUEST_TOOLS: [Driver; 2] = [Driver::VioSerial, Driver::Qxl];
+
 impl Driver {
+    /// The INF, SYS and CAT file stem.
     pub fn name(self) -> &'static str {
         match self {
             Self::Viostor => "viostor",
             Self::NetKvm => "netkvm",
+            Self::VioSerial => "vioser",
+            Self::Qxl => "qxldod",
         }
     }
+
+    /// The folder on the virtio-win media.
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::VioSerial => "vioserial",
+            other => other.name(),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Viostor => "virtio storage",
+            Self::NetKvm => "virtio network",
+            Self::VioSerial => "virtio serial, for the SPICE agent",
+            Self::Qxl => "QXL display",
+        }
+    }
+}
+
+/// The device a package must target: PCI hardware ID and setup class.
+fn device(driver: Driver) -> (&'static str, &'static str) {
+    match driver {
+        Driver::Viostor => (
+            r"pci\ven_1af4&dev_1042",
+            "4d36e97b-e325-11ce-bfc1-08002be10318",
+        ),
+        Driver::NetKvm => (
+            r"pci\ven_1af4&dev_1041",
+            "4d36e972-e325-11ce-bfc1-08002be10318",
+        ),
+        Driver::VioSerial => (
+            r"pci\ven_1af4&dev_1043",
+            "4d36e97d-e325-11ce-bfc1-08002be10318",
+        ),
+        Driver::Qxl => (
+            r"pci\ven_1b36&dev_0100",
+            "4d36e968-e325-11ce-bfc1-08002be10318",
+        ),
+    }
+}
+
+/// A signed driver for other hardware must never be staged: the INF
+/// (lowercased) must name the device's PCI ID, setup class, binary and x64.
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used by the Windows agent and tests")
+)]
+pub fn matches_device(driver: Driver, text: &str) -> bool {
+    let (id, class) = device(driver);
+    text.contains(class)
+        && text.contains(id)
+        && text.contains(&format!("{}.sys", driver.name()))
+        && text.contains("ntamd64")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -58,15 +121,28 @@ pub struct Log {
     pub changes: Vec<Change>,
 }
 
-pub fn plan(packages: [(Package, bool); 2], service_exists: bool, power: Power) -> Result<Log> {
+/// `tools` holds the guest tools found on the media, in [`GUEST_TOOLS`] order.
+pub fn plan(
+    packages: [(Package, bool); 2],
+    tools: Vec<(Package, bool)>,
+    service_exists: bool,
+    power: Power,
+) -> Result<Log> {
     ensure!(
         !service_exists,
         "an existing viostor service requires manual review"
     );
     ensure!(packages[0].0.driver == Driver::Viostor && packages[1].0.driver == Driver::NetKvm);
+    let mut order = GUEST_TOOLS.iter();
+    ensure!(
+        tools
+            .iter()
+            .all(|(p, _)| order.by_ref().any(|d| *d == p.driver)),
+        "guest tools out of order"
+    );
     let storage = packages[0].0.clone();
     let mut changes = vec![];
-    for (package, present) in packages {
+    for (package, present) in packages.into_iter().chain(tools) {
         if !present {
             changes.push(Change::Stage {
                 package,
@@ -94,9 +170,10 @@ impl Log {
             .iter()
             .map(|step| match step {
                 Change::Stage { package, published } => format!(
-                    "{} {} (INF SHA-256 {})",
+                    "{} {} ({}, INF SHA-256 {})",
                     if undo { "Remove" } else { "Stage signed" },
                     published.as_deref().unwrap_or(package.driver.name()),
+                    package.driver.description(),
                     package.inf_hash
                 ),
                 Change::Boot { .. } => if undo {
@@ -119,7 +196,7 @@ impl Log {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let log: Self = serde_json::from_slice(bytes)?;
-        ensure!(log.changes.len() <= 4, "invalid prepare log");
+        ensure!(log.changes.len() <= 6, "invalid prepare log");
         Ok(log)
     }
 }
@@ -192,10 +269,43 @@ mod tests {
                 (package(Driver::Viostor), false),
                 (package(Driver::NetKvm), false),
             ],
+            vec![
+                (package(Driver::VioSerial), false),
+                (package(Driver::Qxl), false),
+            ],
             false,
             initial(),
         )
         .unwrap()
+    }
+
+    // Excerpts of virtio-win 0.1.302's INFs.
+    const QXL: &str = r"classguid={4d36e968-e325-11ce-bfc1-08002be10318}
+catalogfile=qxldod.cat
+qxldod.sys = 1,,
+%rhel%=rhel,ntamd64.6.2
+%rhelqxl.devicedesc% = qxldod_inst, pci\ven_1b36&dev_0100&subsys_11001af4";
+    const SERIAL: &str = r"classguid={4d36e97d-e325-11ce-bfc1-08002be10318}
+catalogfile=vioser.cat
+vioser.sys  = 1,,
+%vendor%=virtioserial,ntamd64.10.0...16299
+%virtioserial.devicedesc%=virtioserial_device, pci\ven_1af4&dev_1043";
+
+    #[test]
+    fn stages_only_packages_for_their_own_device() {
+        assert!(matches_device(Driver::Qxl, QXL));
+        assert!(matches_device(Driver::VioSerial, SERIAL));
+        assert!(!matches_device(Driver::Qxl, SERIAL));
+        assert!(!matches_device(Driver::VioSerial, QXL));
+        assert!(!matches_device(Driver::NetKvm, SERIAL));
+        assert!(!matches_device(
+            Driver::Qxl,
+            &QXL.replace("ntamd64", "ntx86")
+        ));
+        assert_eq!(
+            (Driver::VioSerial.folder(), Driver::VioSerial.name()),
+            ("vioserial", "vioser")
+        );
     }
 
     #[test]
@@ -204,16 +314,29 @@ mod tests {
             (package(Driver::Viostor), true),
             (package(Driver::NetKvm), true),
         ];
-        assert!(plan(packages.clone(), true, initial()).is_err());
+        assert!(plan(packages.clone(), vec![], true, initial()).is_err());
         let power = Power {
             fast_startup: Some(0),
             enabled: Some(0),
             active_file_type: 0,
             ..initial()
         };
-        let p = plan(packages, false, power).unwrap();
+        let p = plan(packages.clone(), vec![], false, power.clone()).unwrap();
         assert!(matches!(p.changes.as_slice(), [Change::Boot { .. }]));
         assert_eq!(p.describe(false).len(), 1);
+        let tools = vec![(package(Driver::Qxl), false)];
+        let p = plan(packages.clone(), tools, false, power.clone()).unwrap();
+        assert!(matches!(
+            p.changes.as_slice(),
+            [Change::Stage { package, .. }, Change::Boot { .. }] if package.driver == Driver::Qxl
+        ));
+        let backwards = vec![
+            (package(Driver::Qxl), false),
+            (package(Driver::VioSerial), false),
+        ];
+        assert!(plan(packages.clone(), backwards, false, power.clone()).is_err());
+        let twice = vec![(package(Driver::Qxl), false), (package(Driver::Qxl), false)];
+        assert!(plan(packages, twice, false, power).is_err());
     }
 
     #[derive(Default)]
@@ -242,12 +365,12 @@ mod tests {
 
     #[test]
     fn write_ahead_and_reverse_undo_at_every_step() {
-        for interruption in 1..=5 {
+        for interruption in 1..=7 {
             let mut machine = Machine {
                 fail_at: Some(interruption),
                 ..Machine::default()
             };
-            assert_eq!(apply(&mut machine, steps()).is_ok(), interruption == 5);
+            assert_eq!(apply(&mut machine, steps()).is_ok(), interruption == 7);
             let log = Log::decode(&machine.log).unwrap();
             assert_eq!(log.changes, machine.writes);
             undo(&mut machine, log).unwrap();

@@ -3,6 +3,8 @@
 //! fragments cross this boundary. There is deliberately no CLI entry point.
 
 mod firmware;
+#[cfg(test)]
+mod net_tests;
 mod ovmf;
 #[cfg(test)]
 mod tests;
@@ -17,6 +19,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -26,6 +29,11 @@ use crate::guid::Guid;
 
 const QEMU: &str = "/usr/bin/qemu-system-x86_64";
 const SWTPM: &str = "/usr/bin/swtpm";
+const PASST: &str = "/usr/bin/passt";
+/// The resolver address the guest is given when the host's own resolver is on
+/// loopback (systemd-resolved). passt maps only DNS (ports 53 and 853) sent
+/// there to the host's resolver; the same address as Podman uses.
+const DNS_FORWARD: &str = "169.254.1.1";
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
@@ -48,6 +56,8 @@ pub enum Error {
     Monitor,
     #[error("swtpm exited unexpectedly")]
     Tpm,
+    #[error("the guest network (passt) did not start")]
+    Network,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -61,12 +71,47 @@ pub struct BootTarget {
     pub guid: Guid,
 }
 
+/// What the guest can reach (T46), chosen at enrollment.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Network {
+    /// The internet and the LAN through passt, run as the VM account. The
+    /// guest cannot reach services that listen only on the host's loopback.
+    #[default]
+    Internet,
+    /// QEMU user networking. The guest also reaches the host's loopback
+    /// services at 10.0.2.2.
+    InternetAndHost,
+    /// No network adapter.
+    #[serde(rename = "none")]
+    Off,
+}
+
+impl Network {
+    pub const NAMES: [&str; 3] = ["internet", "internet-and-host", "none"];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        serde_json::from_value(Value::String(name.to_owned())).ok()
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Network::Internet => "internet and LAN, not the host's local-only services (passt)",
+            Network::InternetAndHost => {
+                "internet, LAN and the host's local-only services (QEMU user networking)"
+            }
+            Network::Off => "none: the VM has no network adapter",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub memory_mib: u32,
     pub vcpus: u8,
     pub geometry: Geometry,
     pub esp: BootTarget,
+    pub network: Network,
 }
 
 #[derive(Clone, Copy)]
@@ -185,6 +230,7 @@ impl Config {
         disk: RawFd,
         tpm: RawFd,
         qmp: RawFd,
+        net: Option<RawFd>,
         code: &str,
     ) -> Vec<String> {
         let driver = backend.driver();
@@ -238,10 +284,6 @@ impl Config {
                 "virtio-blk-pci,drive=disk,logical_block_size={},physical_block_size={},write-cache=on,discard=off,write-zeroes=off,werror=stop,rerror=report",
                 self.geometry.logical, self.geometry.physical
             ),
-            "-netdev",
-            "user,id=net,restrict=on",
-            "-device",
-            "virtio-net-pci,netdev=net,romfile=",
             // Display, sound, pointer and agent go over SPICE. Its socket is
             // reachable only by this account; the desktop user gets each
             // channel as a descriptor the service passes (add_display_client).
@@ -275,7 +317,25 @@ impl Config {
             "-device",
             "usb-redir,chardev=usb2,bus=xhci.0",
         ];
-        args.into_iter().map(str::to_owned).collect()
+        let mut args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        // The adapter goes last, so the other devices keep their PCI slots
+        // whichever network the enrollment chose.
+        let netdev = match (self.network, net) {
+            (Network::Internet, Some(fd)) => Some(format!(
+                "stream,id=net,server=off,addr.type=fd,addr.str={fd}"
+            )),
+            (Network::InternetAndHost, None) => Some("user,id=net".to_owned()),
+            _ => None,
+        };
+        if let Some(netdev) = netdev {
+            args.extend([
+                "-netdev".to_owned(),
+                netdev,
+                "-device".to_owned(),
+                "virtio-net-pci,netdev=net,romfile=".to_owned(),
+            ]);
+        }
+        args
     }
 
     /// Provision a new private VM in an empty directory and start it paused.
@@ -392,8 +452,26 @@ impl Config {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        let tpm = ChildGuard::spawn(swtpm, tpm_dir, [fd])?;
+        let tpm = ChildGuard::spawn(swtpm, tpm_dir, &[fd])?;
         drop(emulator);
+
+        // passt gets its end of a connected socketpair, like swtpm. --fd
+        // implies one client: it creates no socket path and exits with QEMU.
+        let (net, net_peer) = match self.network {
+            Network::Internet => {
+                let (guest_side, passt_side) = UnixStream::pair()?;
+                let fd = passt_side.as_raw_fd();
+                let mut passt = Command::new(PASST);
+                passt
+                    .args(passt_args(fd))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null());
+                let guard = ChildGuard::spawn(passt, &cwd, &[fd])?;
+                (Some(guard), Some(guest_side))
+            }
+            Network::InternetAndHost | Network::Off => (None, None),
+        };
+        let net_fd = net_peer.as_ref().map(AsRawFd::as_raw_fd);
 
         let (monitor, guest) = UnixStream::pair()?;
         monitor.set_read_timeout(Some(TIMEOUT))?;
@@ -401,7 +479,7 @@ impl Config {
         let (disk_fd, tpm_fd, qmp_fd) = (disk.as_raw_fd(), control.as_raw_fd(), guest.as_raw_fd());
         let mut command = Command::new(QEMU);
         command
-            .args(self.arguments(backend, disk_fd, tpm_fd, qmp_fd, code))
+            .args(self.arguments(backend, disk_fd, tpm_fd, qmp_fd, net_fd, code))
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         #[cfg(test)]
@@ -412,12 +490,16 @@ impl Config {
         if matches!(backend, Backend::ClaimedFixture) {
             command.args(["-debugcon", "file:proof"]);
         }
-        let qemu = ChildGuard::spawn(command, &cwd, [disk_fd, tpm_fd, qmp_fd])?;
+        let mut keep = vec![disk_fd, tpm_fd, qmp_fd];
+        keep.extend(net_fd);
+        let qemu = ChildGuard::spawn(command, &cwd, &keep)?;
         drop(control);
         drop(guest);
+        drop(net_peer);
         let mut vm = Vm {
             qemu,
             tpm,
+            net,
             monitor: BufReader::new(monitor),
             cwd,
             vars,
@@ -438,24 +520,50 @@ impl Config {
             eprintln!("paused block graph {graph}");
         }
         self.check_graph(&graph, backend)?;
+        // passt refuses a bad host setup at startup, well before QEMU's
+        // monitor is ready. Do not boot a guest whose chosen network is gone.
+        if let Some(net) = &mut vm.net
+            && net.0.try_wait()?.is_some()
+        {
+            return Err(Error::Network);
+        }
         Ok(vm)
     }
+}
+
+/// passt on a connected socket: no ports forwarded into the guest, and no
+/// mapping of the guest's gateway address to the host's loopback.
+fn passt_args(fd: RawFd) -> Vec<String> {
+    [
+        "--foreground",
+        "--quiet",
+        "--fd",
+        &fd.to_string(),
+        "--no-map-gw",
+        "--dns-forward",
+        DNS_FORWARD,
+        "--tcp-ports",
+        "none",
+        "--udp-ports",
+        "none",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 struct ChildGuard(Child);
 
 impl ChildGuard {
-    fn spawn<const N: usize>(
-        mut command: Command,
-        cwd: &File,
-        keep: [RawFd; N],
-    ) -> Result<Self, Error> {
+    fn spawn(mut command: Command, cwd: &File, keep: &[RawFd]) -> Result<Self, Error> {
         let dir = cwd.as_raw_fd();
         let parent = std::process::id() as libc::pid_t;
         if keep.iter().any(|&fd| fd < 3) {
             return Err(Error::Descriptor);
         }
         command.env_clear();
+        // Copied before fork: the child only reads it.
+        let keep = keep.to_vec();
         // SAFETY: only async-signal-safe calls and raw Linux syscalls after
         // fork. The source fds stay alive through spawn. Change CLOEXEC only
         // in the child, never in the supervisor or its other threads.
@@ -474,7 +582,7 @@ impl ChildGuard {
                 {
                     return Err(io::Error::last_os_error());
                 }
-                for fd in keep {
+                for &fd in &keep {
                     if libc::fcntl(fd, libc::F_SETFD, 0) != 0 {
                         return Err(io::Error::last_os_error());
                     }
@@ -498,6 +606,8 @@ impl Drop for ChildGuard {
 pub struct Vm {
     qemu: ChildGuard,
     tpm: ChildGuard,
+    /// passt, for Network::Internet. It exits on its own once QEMU has.
+    net: Option<ChildGuard>,
     monitor: BufReader<UnixStream>,
     cwd: File,
     vars: PrivateFile,
@@ -688,6 +798,9 @@ impl Vm {
         if !tpm_status.success() {
             return Err(Error::Tpm);
         }
+        // The guest's network has no state to keep: stop and reap passt
+        // whatever its status.
+        drop(self.net.take());
         self.vars.file().sync_all()?;
         self.cwd.sync_all()?;
         Ok(Some(status))

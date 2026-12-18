@@ -13,6 +13,7 @@ use wada_core::firewall::{Device, Installation, KernelDisk, validate};
 use wada_core::gpt::{self, strict};
 use wada_core::guid::Guid;
 use wada_core::host::linux;
+use wada_core::host::qemu::Network;
 use wada_core::scan::{Scan, Source, Usage, scan_disk};
 
 use super::{PRIVATE, policy, registry::Identity};
@@ -37,6 +38,9 @@ pub struct Enrollment {
     pub(super) memory_mib: u32,
     #[serde(default = "default_vcpus")]
     pub(super) vcpus: u8,
+    /// What the guest can reach (T46).
+    #[serde(default)]
+    pub(super) network: Network,
 }
 
 fn default_memory() -> u32 {
@@ -152,6 +156,8 @@ pub struct Summary {
     pub memory_mib: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub vcpus: u8,
+    #[serde(default)]
+    pub network: Network,
 }
 
 // Include the entire logical PMBR, both headers and both complete arrays.
@@ -384,6 +390,7 @@ fn inspect(config: &Enrollment, id: &str, session: &str, claimed: Option<&str>) 
         esp_slot: slot,
         memory_mib: config.memory_mib,
         vcpus: config.vcpus,
+        network: config.network,
         metadata_sha256: [plan.primary(), plan.backup()]
             .map(|b| format!("{:x}", Sha256::digest(b))),
         rules,

@@ -19,6 +19,7 @@ use wada_core::firewall::{Installation, validate};
 use wada_core::gpt::strict;
 use wada_core::guid::{Guid, types};
 use wada_core::host::linux;
+use wada_core::host::qemu::Network;
 
 use super::registry::{self, Phase};
 use super::survey::{self, Enrollment};
@@ -37,11 +38,12 @@ struct Args {
     dedicated: Vec<PathBuf>,
     memory_mib: Option<u32>,
     vcpus: Option<u8>,
+    network: Option<Network>,
 }
 
 fn parse(args: &[OsString]) -> Result<Args> {
     let (mut uid, mut system, mut esp, mut dedicated) = (None, None, None, Vec::new());
-    let (mut memory_mib, mut vcpus) = (None, None);
+    let (mut memory_mib, mut vcpus, mut network) = (None, None, None);
     let mut it = args.iter();
     while let Some(flag) = it.next() {
         let value = it
@@ -60,6 +62,12 @@ fn parse(args: &[OsString]) -> Result<Args> {
             Some("--vcpus") if vcpus.is_none() => {
                 vcpus = Some(value.to_str().context("vcpus")?.parse::<u8>()?);
             }
+            Some("--network") if network.is_none() => {
+                let name = value.to_str().context("network")?;
+                network = Some(Network::from_name(name).with_context(|| {
+                    format!("--network is one of {}", Network::NAMES.join(", "))
+                })?);
+            }
             _ => bail!("unexpected or repeated argument {flag:?}"),
         }
     }
@@ -75,6 +83,7 @@ fn parse(args: &[OsString]) -> Result<Args> {
         dedicated,
         memory_mib,
         vcpus,
+        network,
     })
 }
 
@@ -242,6 +251,11 @@ pub fn enroll(args: &[OsString]) -> Result<()> {
     let (memory, cpus) = survey::default_size(host);
     let (memory_mib, vcpus) = (a.memory_mib.unwrap_or(memory), a.vcpus.unwrap_or(cpus));
     survey::check_size(memory_mib, vcpus, host)?;
+    let network = a.network.unwrap_or_default();
+    ensure!(
+        network != Network::Internet || Path::new("/usr/bin/passt").is_file(),
+        "the default network needs passt: install it, or enroll with --network none"
+    );
     let wwid = survey::wwid(&sys)?;
     ensure!(
         policy::identifier(&wwid) && policy::identifier(&system.node),
@@ -290,6 +304,7 @@ pub fn enroll(args: &[OsString]) -> Result<()> {
         prepare_sha256,
         memory_mib,
         vcpus,
+        network,
     };
     drop(layout);
     drop(source);
@@ -332,6 +347,7 @@ pub fn enroll(args: &[OsString]) -> Result<()> {
             "private_esp": esp_path,
             "memory_mib": memory_mib,
             "vcpus": vcpus,
+            "network": record.network,
         })
     );
     Ok(())
@@ -417,6 +433,7 @@ mod tests {
                 dedicated: vec!["/dev/nvme0n1p4".into()],
                 memory_mib: None,
                 vcpus: None,
+                network: None,
             }
         );
         let sized = parse(&args(&[
@@ -428,9 +445,12 @@ mod tests {
             "8192",
             "--vcpus",
             "4",
+            "--network",
+            "none",
         ]))
         .unwrap();
         assert_eq!((sized.memory_mib, sized.vcpus), (Some(8192), Some(4)));
+        assert_eq!(sized.network, Some(Network::Off));
         for bad in [
             &["--uid", "0", "--system", "/dev/sda3"][..],
             &["--system", "/dev/sda3"],
@@ -438,6 +458,14 @@ mod tests {
             &["--uid", "1000", "--uid", "1001", "--system", "/dev/sda3"],
             &["--uid", "1000", "--system", "/dev/sda3", "--table", "x"],
             &["--uid", "1000", "--system"],
+            &[
+                "--uid",
+                "1000",
+                "--system",
+                "/dev/sda3",
+                "--network",
+                "host",
+            ],
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }

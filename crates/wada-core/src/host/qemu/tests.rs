@@ -23,14 +23,51 @@ pub(super) const CONFIG: Config = Config {
         blocks: 64 * MIB / 512,
         guid: Guid::from_fields(1, 0, 0, [0; 8]),
     },
+    network: Network::Internet,
 };
 
 #[test]
 fn exact_kvm_arguments() {
     assert_eq!(
-        CONFIG.arguments(Backend::Kvm, 8, 9, 10, "/usr/share/OVMF/OVMF_CODE_4M.fd"),
+        CONFIG.arguments(
+            Backend::Kvm,
+            8,
+            9,
+            10,
+            Some(11),
+            "/usr/share/OVMF/OVMF_CODE_4M.fd"
+        ),
         include_str!("kvm.args").lines().collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn network_choices() {
+    let code = "/usr/share/OVMF/OVMF_CODE_4M.fd";
+    let netdev = |network, fd| {
+        let config = Config { network, ..CONFIG };
+        let args = config.arguments(Backend::Kvm, 8, 9, 10, fd, code);
+        let at = args.iter().position(|a| a == "-netdev");
+        at.map(|i| args[i + 1].clone())
+    };
+    assert_eq!(
+        netdev(Network::Internet, Some(11)).as_deref(),
+        Some("stream,id=net,server=off,addr.type=fd,addr.str=11")
+    );
+    assert_eq!(
+        netdev(Network::InternetAndHost, None).as_deref(),
+        Some("user,id=net")
+    );
+    assert_eq!(netdev(Network::Off, None), None);
+    // A missing or unexpected socket never falls back to another network.
+    assert_eq!(netdev(Network::Internet, None), None);
+    assert_eq!(netdev(Network::InternetAndHost, Some(11)), None);
+    for name in Network::NAMES {
+        let network = Network::from_name(name).expect(name);
+        assert_eq!(serde_json::to_value(network).unwrap(), name);
+    }
+    assert_eq!(Network::from_name("host"), None);
+    assert_eq!(Network::default(), Network::Internet);
 }
 
 #[test]
@@ -156,7 +193,7 @@ fn fixture(dir: &Path) -> Result<File> {
 }
 
 #[test]
-#[ignore = "requires QEMU, OVMF, swtpm, clang, lld and mtools on an unprivileged Linux runner"]
+#[ignore = "requires QEMU, OVMF, swtpm, passt, clang, lld and mtools on an unprivileged Linux runner"]
 fn boot_ovmf() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let disk = fixture(tmp.path())?;
@@ -172,7 +209,14 @@ fn boot_ovmf() -> Result<()> {
     let tpm = File::open(tpm)?;
     let mut vm = CONFIG.start(&dir, &disk, Backend::Fixture, &tpm)?;
     for boot in 1..=2 {
-        let pids = [vm.qemu.0.id(), vm.tpm.0.id()];
+        let mut pids = vec![vm.qemu.0.id(), vm.tpm.0.id()];
+        // Boot 1 uses passt, boot 2 QEMU user networking.
+        if let Some(net) = &mut vm.net {
+            ensure!(boot == 1 && net.0.try_wait()?.is_none(), "passt exited");
+            pids.push(net.0.id());
+        } else {
+            ensure!(boot == 2, "boot 1 started without passt");
+        }
         ensure!(!state.join("proof").try_exists()? || fs::read(state.join("proof"))?.is_empty());
         ensure!(vm.execute("query-status")?["running"] == false);
         ensure!(vm.execute("query-tpm")?[0]["model"] == "tpm-crb");
@@ -226,7 +270,11 @@ fn boot_ovmf() -> Result<()> {
             fs::remove_file(state.join("proof"))?;
             // Only the known disposable guest may reuse its own variables
             // without a T32 recovery decision. Never expose this bypass.
-            vm = CONFIG.spawn(
+            let config = Config {
+                network: Network::InternetAndHost,
+                ..CONFIG
+            };
+            vm = config.spawn(
                 vm.cwd,
                 vm.vars,
                 &disk,

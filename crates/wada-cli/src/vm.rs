@@ -38,12 +38,27 @@ pub struct EnrollOptions {
     /// The VM's virtual CPUs. Defaults to half the host's, at most 8.
     #[arg(long, conflicts_with = "remove")]
     pub cpus: Option<u8>,
+    /// What the VM can reach. internet: the internet and LAN, not services that
+    /// listen only on this computer's localhost (the default). internet-and-host:
+    /// those too. none: no network adapter.
+    #[arg(long, value_parser = ["internet", "internet-and-host", "none"], conflicts_with = "remove")]
+    pub network: Option<String>,
     /// Do not ask for confirmation.
     #[arg(long)]
     pub yes: bool,
 }
 
 /// MiB from "8G", "8g", "6144M" or a plain number of MiB.
+/// The service's network name, as the plan shows it (T46).
+fn network(name: &Value) -> &'static str {
+    match name.as_str() {
+        Some("internet") => "internet and LAN, not this computer's local-only services",
+        Some("internet-and-host") => "internet, LAN and this computer's local-only services",
+        Some("none") => "none (no network adapter)",
+        _ => "unknown",
+    }
+}
+
 pub fn parse_memory(text: &str) -> Result<u32, String> {
     let lower = text.trim().to_ascii_lowercase();
     let lower = lower.strip_suffix("ib").unwrap_or(&lower);
@@ -318,13 +333,18 @@ mod linux {
         if let Some(c) = o.cpus {
             command.args(["--vcpus", &c.to_string()]);
         }
+        if let Some(n) = &o.network {
+            command.args(["--network", n]);
+        }
         let out = command.stderr(Stdio::inherit()).output()?;
         ensure!(out.status.success(), "enrollment refused; nothing was kept");
         let result: Value = serde_json::from_slice(&out.stdout)?;
         let id = result["id"].as_str().context("enrollment ID")?;
         println!(
-            "Enrolled as {id}, with {} MiB of memory and {} CPUs. Start it with: wada start",
-            result["memory_mib"], result["vcpus"]
+            "Enrolled as {id}, with {} MiB of memory, {} CPUs and network: {}. Start it with: wada start",
+            result["memory_mib"],
+            result["vcpus"],
+            network(&result["network"])
         );
         Ok(())
     }
@@ -417,6 +437,7 @@ mod linux {
             "VM size: {} MiB of memory, {} CPUs",
             plan["memory_mib"], plan["vcpus"]
         );
+        println!("Network: {}", network(&plan["network"]));
         if let Some(warning) = plan["warning"].as_str() {
             println!("{warning}");
         }

@@ -43,7 +43,9 @@ and the T30 claims have been qualified.
 
 Provision a locked system user `wada-vm` with KVM access via its primary
 group, no disk group, no login shell and no other processes. Install QEMU
-with its SPICE modules, OVMF, swtpm and a kernel with kcmp support. Install
+with its SPICE modules, OVMF, swtpm, passt for the default guest network
+(see [guest-network.md](../docs/design/guest-network.md)) and a kernel with
+kcmp support. Install
 virt-viewer for `remote-viewer` on the desktop. Build without the test-only
 `claimed-fixture` feature. The supervisor keeps the VM state parent
 `/var/lib/wada/vms` and the TPM state parent `/var/lib/swtpm/wada` root-only.

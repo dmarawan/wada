@@ -171,7 +171,7 @@ impl Service {
                     survey.summary,
                 );
                 let response = json!({"id":id,"digest":consent.digest()?,"expires_boottime":consent.expires,
-                    "memory_mib":consent.plan.memory_mib,"vcpus":consent.plan.vcpus,
+                    "memory_mib":consent.plan.memory_mib,"vcpus":consent.plan.vcpus,"network":consent.plan.network,
                     "disk":consent.plan.disk, "wwid":consent.plan.wwid,"geometry":consent.plan.geometry,
                     "partitions":consent.plan.partitions,"private_esp_slot":consent.plan.esp_slot,
                     "warning":"Guest writes can destroy data on the writable partitions. All other source partitions are omitted."});
@@ -232,6 +232,7 @@ impl Service {
                         worker::Size {
                             memory_mib: stage.record.consent.plan.memory_mib,
                             vcpus: stage.record.consent.plan.vcpus,
+                            network: stage.record.consent.plan.network,
                         },
                     )?;
                     map.revalidate(&stage)?;

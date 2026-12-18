@@ -33,10 +33,6 @@ driver=host_device,node-name=source,filename=/dev/fdset/1,aio=native,read-only=o
 driver=raw,node-name=disk,file=source,read-only=off,auto-read-only=off,cache.direct=on,cache.no-flush=off,discard=ignore,detect-zeroes=off
 -device
 virtio-blk-pci,drive=disk,logical_block_size=512,physical_block_size=4096,write-cache=on,discard=off,write-zeroes=off,werror=stop,rerror=report
--netdev
-user,id=net,restrict=on
--device
-virtio-net-pci,netdev=net,romfile=
 -spice
 unix=on,addr=spice.sock,disable-ticketing=on,seamless-migration=off
 -device
@@ -65,3 +61,7 @@ usb-redir,chardev=usb1,bus=xhci.0
 spicevmc,id=usb2,name=usbredir
 -device
 usb-redir,chardev=usb2,bus=xhci.0
+-netdev
+stream,id=net,server=off,addr.type=fd,addr.str=11
+-device
+virtio-net-pci,netdev=net,romfile=

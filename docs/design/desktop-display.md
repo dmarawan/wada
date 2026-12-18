@@ -17,10 +17,11 @@ channel as an already-connected socket.
 | `virtserialport` `com.redhat.spice.0` | clipboard, resolution follows the window | vioserial and spice-vdagent |
 | two `usb-redir` slots | USB devices the person picks in the viewer | built-in, per device |
 
-Without the guest tools Windows shows a fixed resolution and no shared
-clipboard; display, pointer, keyboard, sound and USB work with built-in drivers.
-Staging the QXL driver, vioserial and spice-vdagent belongs with T9's driver
-staging (T45).
+Display, pointer, keyboard, sound and USB work with Windows' built-in drivers.
+`wada prepare` stages the QXL and vioserial drivers with viostor and NetKVM
+(T45, see [windows-prepare.md](windows-prepare.md)). The SPICE agent itself
+is a program installed inside the VM; without it Windows keeps a fixed
+resolution and has no shared clipboard.
 
 ## How a viewer connects
 

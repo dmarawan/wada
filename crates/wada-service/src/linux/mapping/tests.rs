@@ -51,6 +51,7 @@ fn claimed_fixture() -> Result<()> {
 const FIXTURE_SIZE: super::super::worker::Size = super::super::worker::Size {
     memory_mib: 2048,
     vcpus: 2,
+    network: wada_core::host::qemu::Network::Internet,
 };
 
 fn exercise(l: u64) -> Result<()> {

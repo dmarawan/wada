@@ -62,23 +62,50 @@ struct Windows {
 }
 
 impl Windows {
-    fn inf(&self, driver: Driver) -> PathBuf {
+    fn inf_in(&self, driver: Driver, release: &str) -> PathBuf {
         self.media
-            .join(driver.name())
-            .join(self.release)
+            .join(driver.folder())
+            .join(release)
             .join("amd64")
             .join(format!("{}.inf", driver.name()))
     }
 
+    fn inf(&self, driver: Driver) -> PathBuf {
+        self.inf_in(driver, self.release)
+    }
+
+    /// A guest tool's INF for this release, or the Windows 10 build, which
+    /// also serves Windows 11 (virtio-win ships QXL only for w10).
+    fn tool_inf(&self, driver: Driver) -> Option<PathBuf> {
+        [self.release, "w10"]
+            .into_iter()
+            .map(|release| self.inf_in(driver, release))
+            .find(|path| path.is_file())
+    }
+
     fn inspect(&self) -> Result<Log> {
-        let package = |driver| -> Result<_> {
-            let package = drivers::verify(driver, &self.inf(driver))
+        let package = |driver, inf: &std::path::Path| -> Result<_> {
+            let package = drivers::verify(driver, inf)
                 .with_context(|| format!("checking {driver:?} for {}", self.release))?;
             let present = drivers::find(&package)?.is_some();
             Ok((package, present))
         };
+        let mut tools = Vec::new();
+        for driver in plan::GUEST_TOOLS {
+            match self.tool_inf(driver) {
+                Some(inf) => tools.push(package(driver, &inf)?),
+                None => println!(
+                    "Not on this virtio-win media: the {} driver. The VM still works without it.",
+                    driver.description()
+                ),
+            }
+        }
         plan::plan(
-            [package(Driver::Viostor)?, package(Driver::NetKvm)?],
+            [
+                package(Driver::Viostor, &self.inf(Driver::Viostor))?,
+                package(Driver::NetKvm, &self.inf(Driver::NetKvm))?,
+            ],
+            tools,
             service::exists()?,
             power::read()?,
         )
@@ -134,7 +161,13 @@ impl Host for Windows {
     fn apply(&mut self, step: &mut Change) -> Result<()> {
         match step {
             Change::Stage { package, published } => {
-                *published = Some(drivers::stage(package, &self.inf(package.driver))?);
+                let inf = if plan::GUEST_TOOLS.contains(&package.driver) {
+                    self.tool_inf(package.driver)
+                        .context("guest tool missing from the media")?
+                } else {
+                    self.inf(package.driver)
+                };
+                *published = Some(drivers::stage(package, &inf)?);
                 Ok(())
             }
             Change::Boot { storage, image } => {

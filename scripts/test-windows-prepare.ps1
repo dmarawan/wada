@@ -49,8 +49,12 @@ try {
     if ($LASTEXITCODE) { throw 'Apply failed' }
     $applied = Snapshot
     $added = @($applied.Packages | Where-Object { $_ -notin $before.Packages })
-    if ($added.Count -ne 2 -or !($added -match '\\viostor\.inf\|') -or !($added -match '\\netkvm\.inf\|')) {
-        throw "Expected viostor and NetKVM in the Driver Store. Added $added"
+    # T45: the display guest tools are staged too when the media has them,
+    # and the stable virtio-win media does.
+    $expected = 'viostor', 'netkvm', 'vioser', 'qxldod'
+    $missing = @($expected | Where-Object { $name = $_; !($added -match "\\$name\.inf\|") })
+    if ($added.Count -ne $expected.Count -or $missing.Count) {
+        throw "Expected $($expected -join ', ') in the Driver Store. Added $added"
     }
     if ($applied.HiberbootEnabled -ne 0 -or $applied.HibernateEnabled -ne 0 -or !$applied.Journal) {
         throw 'Power state or undo log missing'

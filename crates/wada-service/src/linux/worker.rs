@@ -12,7 +12,7 @@ use wada_core::{
     firewall::{ValidatedLayout, planner::PrivateEsp},
     gpt::strict::Geometry,
     guid::Guid,
-    host::qemu::{BootTarget, Config},
+    host::qemu::{BootTarget, Config, Network},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -26,13 +26,15 @@ struct Boot {
     guid: [u8; 16],
     memory_mib: u32,
     vcpus: u8,
+    network: Network,
 }
 
-/// The VM's memory and CPUs, from the consented plan.
+/// The VM's memory, CPUs and network, from the consented plan.
 #[derive(Clone, Copy)]
 pub struct Size {
     pub memory_mib: u32,
     pub vcpus: u8,
+    pub network: Network,
 }
 
 impl Boot {
@@ -54,6 +56,7 @@ impl Boot {
                 blocks: self.blocks,
                 guid: Guid::from_bytes(self.guid),
             },
+            network: self.network,
         })
     }
 }
@@ -244,6 +247,7 @@ impl Worker {
             guid: *esp.guid.as_bytes(),
             memory_mib: size.memory_mib,
             vcpus: size.vcpus,
+            network: size.network,
         };
         let (control, child) = UnixStream::pair()?;
         control.set_read_timeout(Some(Duration::from_secs(45)))?;

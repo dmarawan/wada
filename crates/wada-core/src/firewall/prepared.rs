@@ -40,7 +40,9 @@ fn verify(journal: &[u8], system: &[u8]) -> Result<(String, String)> {
     let log: Value = serde_json::from_slice(journal).map_err(|_| Error::Incomplete)?;
     let steps = log["changes"].as_array().ok_or(Error::Incomplete)?;
     let mut sequence = steps.as_slice();
-    for driver in ["Viostor", "NetKvm"] {
+    // Each package was staged only if absent, and the guest tools only if the
+    // media had them (T45), always in this order.
+    for driver in ["Viostor", "NetKvm", "VioSerial", "Qxl"] {
         if let Some(step) = sequence.first()
             && step["Stage"]["package"]["driver"] == driver
         {
@@ -202,5 +204,29 @@ mod tests {
             .unwrap()
             .push(json!({"Power":{"after":null}}));
         assert!(verify(log.to_string().as_bytes(), &bytes(0, 0)).is_err());
+    }
+
+    #[test]
+    fn guest_tools_are_optional_but_ordered_and_received() {
+        let image =
+            r"\SystemRoot\System32\DriverStore\FileRepository\viostor.inf_amd64_abc\viostor.sys";
+        let boot = json!({"Boot":{"image":image,"storage":{"driver":"Viostor","sys_hash":"a".repeat(64)}}});
+        let stage = |driver: &str, published: Option<&str>| json!({"Stage":{"package":{"driver":driver},"published":published}});
+        // Only the journal's shape is checked here; the hive is the same as above.
+        let shape = |changes: Vec<Value>| -> bool {
+            let log = json!({ "changes": changes }).to_string();
+            !matches!(verify(log.as_bytes(), &[]), Err(Error::Incomplete))
+        };
+        let all = |d: &[&str]| {
+            let mut v: Vec<_> = d.iter().map(|d| stage(d, Some("oem9.inf"))).collect();
+            v.push(boot.clone());
+            v
+        };
+        assert!(shape(all(&["Viostor", "NetKvm", "VioSerial", "Qxl"])));
+        assert!(shape(all(&["Viostor", "Qxl"])));
+        assert!(shape(all(&["VioSerial"])));
+        assert!(!shape(all(&["Qxl", "VioSerial"])));
+        assert!(!shape(all(&["Qxl", "Qxl"])));
+        assert!(!shape(vec![stage("Qxl", None), boot.clone()]));
     }
 }
