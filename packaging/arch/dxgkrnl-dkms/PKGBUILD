@@ -1,12 +1,13 @@
 pkgname=dxgkrnl-dkms
 pkgver=6.18.64.2
-pkgrel=1
+pkgrel=2
 pkgdesc='Microsoft Hyper-V GPU partitioning guest driver'
 arch=('x86_64')
 url='https://github.com/microsoft/WSL2-Linux-Kernel'
 license=('GPL-2.0-only')
 depends=('dkms')
-optdepends=('linux-headers: for linux' 'linux-lts-headers: for linux-lts')
+optdepends=('linux-headers: for linux' 'linux-lts-headers: for linux-lts'
+            'linux-omarchy-headers: for linux-omarchy')
 
 # WSL rolling-lts/wsl/6.18.64.2. Fetch only the module and its matching UAPI.
 _commit=3982a2100b5f763d875296f55a21df102a9c7dca

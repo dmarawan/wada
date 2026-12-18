@@ -496,9 +496,25 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Install Arch build tools and both kernels
+      - name: Install Arch build tools and kernels
         run: |
           pacman -Syu --noconfirm --needed base-devel dkms kmod linux linux-headers linux-lts linux-lts-headers
+      - name: Install the signed Omarchy kernel and matching headers
+        run: |
+          set -euo pipefail
+          # Limit the extra repository to explicit targets in this container.
+          curl -fsSL --retry 3 -o /tmp/omarchy.gpg https://raw.githubusercontent.com/omacom/openpgpkey/3358c016246e2105a13714ed8322c7a1baba0466/omarchy.gpg
+          echo '9f8c649ef5cf9326d276f74383d4811c08cf91f4a3eb6748f7eb8cd7ba645989  /tmp/omarchy.gpg' | sha256sum -c -
+          pacman-key --add /tmp/omarchy.gpg
+          pacman-key --lsign-key 40DFB630FF42BCFFB047046CF0134EE680CAC571 0C370F6E842C95CE724A651F8421F6BC798B6132
+          cat >> /etc/pacman.conf <<'EOF'
+
+          [omarchy]
+          Server = https://pkgs.omarchy.org/stable/$arch
+          SigLevel = Required DatabaseOptional
+          Usage = Sync
+          EOF
+          pacman -Sy --needed --noconfirm omarchy/linux-omarchy omarchy/linux-omarchy-headers
       - uses: actions/checkout@v4
       - name: Build the package as an unprivileged user
         run: |
@@ -510,13 +526,13 @@ jobs:
           # Extract the package without triggering pacman's DKMS install hooks.
           bsdtar -C / -xf dxgkrnl-dkms-*.pkg.tar.zst usr/src
           dkms add /usr/src/dxgkrnl-*
-      - name: Build and inspect both modules without loading them
+      - name: Build and inspect all three modules without loading them
         run: |
           set -euo pipefail
           src=(/usr/src/dxgkrnl-*)
           version=${src[0]##*/dxgkrnl-}
           failed=0
-          for pkg in linux linux-lts; do
+          for pkg in linux linux-lts linux-omarchy; do
             release=$(pacman -Qlq "$pkg" | awk -F/ '/\/pkgbase$/ {print $5}')
             test -d "/usr/lib/modules/$release/build"
             echo "Building $pkg $release"
@@ -531,6 +547,11 @@ jobs:
             [[ $(modinfo -F vermagic "${module[0]}") == "$release "* ]]
           done
           exit "$failed"
+
+      - name: Report Arch D3D12 driver availability
+        run: |
+          pacman -Swdd --noconfirm --cachedir /tmp extra/mesa
+          bsdtar -tf /tmp/mesa-*.pkg.tar.zst | grep -i d3d12 || echo 'No d3d12 files in mesa'
 
   arch-package:
     runs-on: ubuntu-latest
