@@ -880,7 +880,9 @@ pub fn open_fat(
         len,
         pos: 0,
     };
-    crate::fat::Fat32::open(window, len).map_err(io::Error::other)
+    // Only read, so a filesystem that stops short of the partition's end is
+    // fine.
+    crate::fat::Fat32::open_fit(window, len, crate::fat::Fit::Within).map_err(io::Error::other)
 }
 
 pub mod firmware;

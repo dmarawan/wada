@@ -107,7 +107,7 @@ How `wada start` runs a mode B session (`run_shared` in
 3. The boot VHDX holds Limine, those files and a config that boots them at
    once with the native command line plus `wada.nbd=<port>`. The port is
    the enrollment id; its Hyper-V socket service is registered for Linux
-   guests (`GuestCommunicationServices`) and removed with the enrollment.
+   guests (`GuestCommunicationServices`, the GUID without braces, as Hyper-V reads it) and removed with the enrollment.
 4. The fingerprint covers the disk's plan, the VM's settings, the boot
    entry and the command line, not the files: a kernel update does not
    make `--quick` ask again.

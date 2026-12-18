@@ -132,6 +132,20 @@ fn rejects_damaged_or_hostile_volumes() {
     bytes[510] = 0;
     assert!(matches!(invalid(&bytes), FatError::Invalid(_)));
     assert!(Fat32::open(Cursor::new(&good), good.len() as u64 - 512).is_err());
+    // A partition may end past its filesystem, but only a read may allow it.
+    let mut longer = good.clone();
+    longer.extend_from_slice(&[0; 4096]);
+    let len = longer.len() as u64;
+    assert!(matches!(
+        Fat32::open(Cursor::new(&longer), len),
+        Err(FatError::Size { .. })
+    ));
+    let mut fat = Fat32::open_fit(Cursor::new(&longer), len, Fit::Within).unwrap();
+    assert!(fat.find(LOADER).is_ok());
+    assert!(matches!(
+        Fat32::open_fit(Cursor::new(&good), good.len() as u64 - 512, Fit::Within),
+        Err(FatError::Size { .. })
+    ));
 
     // An MBR or GPT disk image is not a raw volume.
     let mut bytes = good.clone();
