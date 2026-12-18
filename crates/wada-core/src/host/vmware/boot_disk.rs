@@ -9,6 +9,8 @@
 //! independent-nonpersistent from a read-only file: what the guest writes
 //! there is gone at power-off.
 
+use std::io::{Cursor, Write};
+
 use thiserror::Error;
 
 use crate::fat::format::{FormatError, FormatOptions, format};
@@ -16,6 +18,7 @@ use crate::firewall::planner::encode;
 use crate::gpt::strict::Geometry;
 use crate::gpt::{GptPartition, GptTable};
 use crate::guid::{Guid, types};
+use crate::vhdx;
 
 /// Files in the VM folder for the boot disk.
 pub const BOOT_IMAGE: &str = "boot.img";
@@ -59,6 +62,8 @@ pub enum BootDiskError {
     Fat(#[from] FormatError),
     #[error("could not write the boot disk's partition table: {0}")]
     Gpt(String),
+    #[error("could not encode the boot disk as VHDX: {0}")]
+    Vhdx(#[from] vhdx::Error),
 }
 
 /// What the VM boots: the file at `path` on the partition `esp`.
@@ -119,6 +124,17 @@ pub fn image(target: &BootTarget) -> Result<Vec<u8>, BootDiskError> {
     )
 }
 
+/// Write the same GPT and ESP into a fixed VHDX. See [`vhdx::write_fixed`]
+/// for destination and seed requirements.
+pub fn write_vhdx(
+    target: &BootTarget,
+    out: &mut impl Write,
+    seed: &[u8],
+) -> Result<(), BootDiskError> {
+    vhdx::write_fixed(&mut Cursor::new(image(target)?), out, seed)?;
+    Ok(())
+}
+
 /// The smallest boot disk, in whole MiB, that holds `payload` bytes of
 /// files besides Limine, with room for FAT's own structures.
 pub fn disk_bytes_for(payload: u64) -> u64 {
@@ -129,6 +145,20 @@ pub fn disk_bytes_for(payload: u64) -> u64 {
 /// A boot disk of `bytes` (whole MiB, at least the default size): GPT, one
 /// ESP holding `files`, GPT backup.
 pub fn disk(files: &[(&str, &[u8])], bytes: u64) -> Result<Vec<u8>, BootDiskError> {
+    partition_disk(types::EFI_SYSTEM, files, bytes)
+}
+
+// The Windows test needs a partition type Windows gives a drive letter.
+#[cfg(test)]
+fn gpt_image(type_guid: Guid, files: &[(&str, &[u8])]) -> Result<Vec<u8>, BootDiskError> {
+    partition_disk(type_guid, files, DISK_BYTES)
+}
+
+fn partition_disk(
+    type_guid: Guid,
+    files: &[(&str, &[u8])],
+    bytes: u64,
+) -> Result<Vec<u8>, BootDiskError> {
     if bytes < DISK_BYTES || !bytes.is_multiple_of(MIB) {
         return Err(BootDiskError::Gpt(format!(
             "a boot disk of {bytes} bytes is not a whole number of MiB from 38 MiB"
@@ -142,7 +172,7 @@ pub fn disk(files: &[(&str, &[u8])], bytes: u64) -> Result<Vec<u8>, BootDiskErro
         disk_guid: DISK_GUID,
         partitions: vec![GptPartition {
             number: 1,
-            type_guid: types::EFI_SYSTEM,
+            type_guid,
             unique_guid: PARTITION_GUID,
             first_lba: first,
             last_lba: last,
