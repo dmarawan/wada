@@ -2,7 +2,7 @@
 //! systems live where, and decides whether one of them can safely be booted as
 //! a virtual machine from the other.
 //!
-//! Nothing in this crate writes to a disk. See `AGENTS.md` for the safety rules.
+//! The NBD server writes only through a caller-supplied backend. See `AGENTS.md`.
 
 pub mod bcd;
 pub mod classify;
@@ -14,9 +14,11 @@ pub mod firewall;
 pub mod gpt;
 pub mod guid;
 pub mod host;
+pub mod nbd;
 pub mod ntfs;
 pub mod probe;
 pub mod scan;
+pub mod vhdx;
 
 #[cfg(test)]
 mod testutil;

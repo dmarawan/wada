@@ -25,7 +25,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs mtools
+          sudo apt-get install -y gdisk ntfs-3g dosfstools btrfs-progs mtools qemu-utils
           echo "WADA_REQUIRE_IMAGE_TOOLS=1" >> "$GITHUB_ENV"
       - run: cargo test --workspace
       - name: Build wada for Linux, for wada prepare on the person's machine
@@ -52,6 +52,29 @@ jobs:
           targets: x86_64-pc-windows-gnu
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check --workspace --all-targets --locked --target x86_64-pc-windows-gnu
+
+  nbd-client:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the ignored kernel test without privileges
+        run: |
+          set -eo pipefail
+          binary=$(cargo test --locked -p wada-core --test nbd_linux --no-run --message-format=json |
+            jq -r 'select(.target.name == "nbd_linux" and .executable != null) | .executable')
+          test -x "$binary"
+          echo "NBD_TEST=$binary" >> "$GITHUB_ENV"
+      - name: Exercise a fresh NBD device backed by a temporary file
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo modprobe --first-time nbd nbds_max=1 max_part=0
+          trap 'sudo udevadm settle; sudo modprobe -r nbd || true' EXIT
+          sudo apt-get install -y nbd-client
+          sudo udevadm settle
+          sudo env WADA_NBD_TEST=1 "$NBD_TEST" --ignored --exact kernel_client --nocapture
 
   firewall-dm:
     runs-on: ubuntu-latest
@@ -448,3 +471,46 @@ jobs:
           path: |
             ${{ runner.temp }}/native.log
             /run/wada-fio/*.log
+
+  arch-dxgkrnl:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install Arch build tools and both kernels
+        run: |
+          pacman -Syu --noconfirm --needed base-devel dkms kmod linux linux-headers linux-lts linux-lts-headers
+      - uses: actions/checkout@v4
+      - name: Build the package as an unprivileged user
+        run: |
+          useradd -m builder
+          cp -r packaging/arch/dxgkrnl-dkms /home/builder/build
+          chown -R builder:builder /home/builder/build
+          cd /home/builder/build
+          runuser -u builder -- makepkg --noconfirm
+          # Extract the package without triggering pacman's DKMS install hooks.
+          bsdtar -C / -xf dxgkrnl-dkms-*.pkg.tar.zst usr/src
+          dkms add /usr/src/dxgkrnl-*
+      - name: Build and inspect both modules without loading them
+        run: |
+          set -euo pipefail
+          src=(/usr/src/dxgkrnl-*)
+          version=${src[0]##*/dxgkrnl-}
+          failed=0
+          for pkg in linux linux-lts; do
+            release=$(pacman -Qlq "$pkg" | awk -F/ '/\/pkgbase$/ {print $5}')
+            test -d "/usr/lib/modules/$release/build"
+            echo "Building $pkg $release"
+            if ! dkms build "dxgkrnl/$version" -k "$release"; then
+              cat "/var/lib/dkms/dxgkrnl/$version/build/make.log" || true
+              failed=1
+              continue
+            fi
+            module=(/var/lib/dkms/dxgkrnl/"$version"/"$release"/x86_64/module/dxgkrnl.ko*)
+            modinfo "${module[0]}"
+            test "$(modinfo -F name "${module[0]}")" = dxgkrnl
+            [[ $(modinfo -F vermagic "${module[0]}") == "$release "* ]]
+          done
+          exit "$failed"

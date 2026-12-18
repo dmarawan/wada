@@ -1,0 +1,55 @@
+pkgname=dxgkrnl-dkms
+pkgver=6.18.64.2
+pkgrel=1
+pkgdesc='Microsoft Hyper-V GPU partitioning guest driver'
+arch=('x86_64')
+url='https://github.com/microsoft/WSL2-Linux-Kernel'
+license=('GPL-2.0-only')
+depends=('dkms')
+optdepends=('linux-headers: for linux' 'linux-lts-headers: for linux-lts')
+
+# WSL rolling-lts/wsl/6.18.64.2. Fetch only the module and its matching UAPI.
+_commit=3982a2100b5f763d875296f55a21df102a9c7dca
+_base="https://raw.githubusercontent.com/microsoft/WSL2-Linux-Kernel/$_commit"
+_files=(Makefile dxgadapter.c dxgkrnl.h dxgmodule.c dxgprocess.c dxgsyncfile.c
+        dxgsyncfile.h dxgvmbus.c dxgvmbus.h hmgr.c hmgr.h ioctl.c misc.c misc.h)
+source=(vmbus-ids.patch dkms.conf "d3dkmthk-$_commit.h::$_base/include/uapi/misc/d3dkmthk.h")
+for _file in "${_files[@]}"; do
+    source+=("$_commit-$_file::$_base/drivers/hv/dxgkrnl/$_file")
+done
+sha256sums=(
+    '351c671fb5a0046d357cea6b32c064a1de6b4cdeaab4c32306cf09faa6cb47ed'
+    '248ccf318741d2e6e7c467cffc495213f9a63165982a0baa11464ff20f78ef8f'
+    '00d7b0aaea43d0e2a1f4b06f4d3f55acd023ed17407567b5ec1552c99d54ccef'
+    'bfb9f00fd15d52265eea7dd89dc436ba6fc00e3ba9835241a8b100ad4ca3e743'
+    'cee4ea767b75e860d90ae5718d0a83fd41035b7e29968488b3dd625a4efb46ca'
+    'e83af73b10960e1ba2f752483c8459b65d1cc004013466095d09b3b1f7949c4b'
+    '6acbd8ac670e2796cb1c2142dcb7b080c1360c00ee7bf355184a92ad76d3c73c'
+    '78400afb458ee96f3d1b2188486918407e56e137faf85900f9e2376df41fb1c1'
+    'bedc91933982f7bed6d14713f3f0c27c186f73e97b88d08060cd025f4dce45a9'
+    'e5b4e4e50db66fae851fe6749af11c8143f9986461688c6f46480685cbc37330'
+    'f20ca980bf8b758977d3ec0690860bedf53b31be58493ec5c48769f2fe1ebe89'
+    '931bc59477a923fae6a7f76effb5b9ebc9fd599b3672905a7a87797f69c55481'
+    '37c2f72ae2b01afe8cf950914ffd2725654259a1f38cc508663828a6e25ecfb0'
+    '48cdb16c621234d484e336709a6ea54d03638faff2178ee08d066147066bdde1'
+    '05ff06664304876cd71be4fbb10deb89b4e5a837177738c8a4190b810eeafb0f'
+    'df3ae757086bc8097e1914e0bb711c569ab9a6ea66a1e426a070a5af2240d17d'
+    'de7bc643a6096f581a93f991f94e9dd069d197f1a89e583268320f5c5e3cb8fe'
+)
+
+prepare() {
+    local file
+    for file in "${_files[@]}"; do
+        cp "$_commit-$file" "$file"
+    done
+    patch -p1 < vmbus-ids.patch
+}
+
+package() {
+    local dest="$pkgdir/usr/src/dxgkrnl-$pkgver"
+    install -Dm644 "d3dkmthk-$_commit.h" "$dest/include/uapi/misc/d3dkmthk.h"
+    install -m644 "${_files[@]}" "$dest/"
+    # Kbuild finds the WSL-only UAPI here. All other headers come from Arch.
+    printf '\nccflags-y += -I$(src)/include\n' >> "$dest/Makefile"
+    sed "s/@VERSION@/$pkgver/g" dkms.conf > "$dest/dkms.conf"
+}
