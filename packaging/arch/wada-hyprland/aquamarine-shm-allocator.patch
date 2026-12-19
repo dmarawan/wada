@@ -1,0 +1,220 @@
+diff --git a/include/aquamarine/allocator/Allocator.hpp b/include/aquamarine/allocator/Allocator.hpp
+index 2dc1ee5..2f6730d 100644
+--- a/include/aquamarine/allocator/Allocator.hpp
++++ b/include/aquamarine/allocator/Allocator.hpp
+@@ -17,6 +17,7 @@ namespace Aquamarine {
+     enum eAllocatorType {
+         AQ_ALLOCATOR_TYPE_GBM = 0,
+         AQ_ALLOCATOR_TYPE_DRM_DUMB,
++        AQ_ALLOCATOR_TYPE_SHM,
+     };
+ 
+     class IAllocator {
+diff --git a/include/aquamarine/allocator/Shm.hpp b/include/aquamarine/allocator/Shm.hpp
+new file mode 100644
+index 0000000..35f0de1
+--- /dev/null
++++ b/include/aquamarine/allocator/Shm.hpp
+@@ -0,0 +1,51 @@
++#pragma once
++
++#include "Allocator.hpp"
++
++namespace Aquamarine {
++    class CShmAllocator;
++    class CBackend;
++    class CSwapchain;
++
++    // Plain memory buffers for outputs that are never scanned out, such as a
++    // headless output on a machine with no DRM device. Under GPU-P in a
++    // Hyper-V guest the GPU is reached through /dev/dxg and there is no render
++    // node, so GBM cannot be used.
++    class CShmBuffer : public IBuffer {
++      public:
++        virtual ~CShmBuffer();
++
++        virtual eBufferCapability                      caps();
++        virtual eBufferType                            type();
++        virtual void                                   update(const Hyprutils::Math::CRegion& damage);
++        virtual bool                                   isSynchronous();
++        virtual bool                                   good();
++        virtual SSHMAttrs                              shm();
++        virtual std::tuple<uint8_t*, uint32_t, size_t> beginDataPtr(uint32_t flags);
++        virtual void                                   endDataPtr();
++
++      private:
++        CShmBuffer(const SAllocatorBufferParams& params);
++
++        SSHMAttrs attrs;
++        uint8_t*  data = nullptr;
++        size_t    len  = 0;
++
++        friend class CShmAllocator;
++    };
++
++    class CShmAllocator : public IAllocator {
++      public:
++        static Hyprutils::Memory::CSharedPointer<CShmAllocator> create(Hyprutils::Memory::CWeakPointer<CBackend> backend_);
++
++        virtual Hyprutils::Memory::CSharedPointer<IBuffer>      acquire(const SAllocatorBufferParams& params, Hyprutils::Memory::CSharedPointer<CSwapchain> swapchain_);
++        virtual Hyprutils::Memory::CSharedPointer<CBackend>     getBackend();
++        virtual int                                             drmFD();
++        virtual eAllocatorType                                  type();
++
++      private:
++        CShmAllocator(Hyprutils::Memory::CWeakPointer<CBackend> backend_);
++
++        Hyprutils::Memory::CWeakPointer<CBackend> backend;
++    };
++};
+diff --git a/src/allocator/Shm.cpp b/src/allocator/Shm.cpp
+new file mode 100644
+index 0000000..8f6fcb9
+--- /dev/null
++++ b/src/allocator/Shm.cpp
+@@ -0,0 +1,116 @@
++#include <aquamarine/allocator/Shm.hpp>
++#include <aquamarine/backend/Backend.hpp>
++#include "FormatUtils.hpp"
++#include <sys/mman.h>
++#include <unistd.h>
++#include <cstring>
++#include <format>
++
++using namespace Aquamarine;
++using namespace Hyprutils::Memory;
++#define SP CSharedPointer
++#define WP CWeakPointer
++
++Aquamarine::CShmBuffer::CShmBuffer(const SAllocatorBufferParams& params) {
++    size = params.size;
++
++    const int stride = (int)params.size.x * 4;
++    len              = (size_t)stride * (size_t)params.size.y;
++    if (len == 0)
++        return;
++
++    // A memfd rather than malloc so the buffer can be handed to a client or
++    // another process as wl_shm if that is ever needed.
++    int fd = memfd_create("aq-shm", MFD_CLOEXEC);
++    if (fd < 0)
++        return;
++
++    if (ftruncate(fd, (off_t)len) < 0) {
++        close(fd);
++        return;
++    }
++
++    void* mapped = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (mapped == MAP_FAILED) {
++        close(fd);
++        return;
++    }
++
++    data         = (uint8_t*)mapped;
++    attrs.fd     = fd;
++    attrs.format = params.format;
++    attrs.size   = params.size;
++    attrs.stride = stride;
++    attrs.offset = 0;
++    attrs.success = true;
++}
++
++Aquamarine::CShmBuffer::~CShmBuffer() {
++    events.destroy.emit();
++    if (data)
++        munmap(data, len);
++    if (attrs.success)
++        close(attrs.fd);
++}
++
++eBufferCapability Aquamarine::CShmBuffer::caps() {
++    return BUFFER_CAPABILITY_DATAPTR;
++}
++
++eBufferType Aquamarine::CShmBuffer::type() {
++    return BUFFER_TYPE_SHM;
++}
++
++void Aquamarine::CShmBuffer::update(const Hyprutils::Math::CRegion& damage) {
++    ;
++}
++
++bool Aquamarine::CShmBuffer::isSynchronous() {
++    return true;
++}
++
++bool Aquamarine::CShmBuffer::good() {
++    return attrs.success;
++}
++
++SSHMAttrs Aquamarine::CShmBuffer::shm() {
++    return attrs;
++}
++
++std::tuple<uint8_t*, uint32_t, size_t> Aquamarine::CShmBuffer::beginDataPtr(uint32_t flags) {
++    return {data, attrs.format, len};
++}
++
++void Aquamarine::CShmBuffer::endDataPtr() {
++    ;
++}
++
++SP<CShmAllocator> Aquamarine::CShmAllocator::create(WP<CBackend> backend_) {
++    return SP<CShmAllocator>(new CShmAllocator(backend_));
++}
++
++Aquamarine::CShmAllocator::CShmAllocator(WP<CBackend> backend_) : backend(backend_) {
++    ;
++}
++
++SP<IBuffer> Aquamarine::CShmAllocator::acquire(const SAllocatorBufferParams& params, SP<CSwapchain> swapchain_) {
++    auto buf = SP<CShmBuffer>(new CShmBuffer(params));
++    if (!buf->good()) {
++        backend->log(AQ_LOG_ERROR, std::format("shm: failed to allocate a {} buffer of {}", fourccToName(params.format), params.size));
++        return nullptr;
++    }
++
++    return buf;
++}
++
++SP<CBackend> Aquamarine::CShmAllocator::getBackend() {
++    return backend.lock();
++}
++
++int Aquamarine::CShmAllocator::drmFD() {
++    return -1;
++}
++
++eAllocatorType Aquamarine::CShmAllocator::type() {
++    return AQ_ALLOCATOR_TYPE_SHM;
++}
+diff --git a/src/backend/Backend.cpp b/src/backend/Backend.cpp
+index dbd7147..8b66cb1 100644
+--- a/src/backend/Backend.cpp
++++ b/src/backend/Backend.cpp
+@@ -4,7 +4,9 @@
+ #include <aquamarine/backend/DRM.hpp>
+ #include <aquamarine/backend/Null.hpp>
+ #include <aquamarine/allocator/GBM.hpp>
++#include <aquamarine/allocator/Shm.hpp>
+ #include <hyprutils/os/FileDescriptor.hpp>
++#include <algorithm>
+ #include <ranges>
+ #include <sys/timerfd.h>
+ #include <ctime>
+@@ -173,6 +175,14 @@ bool Aquamarine::CBackend::start() {
+         }
+     }
+ 
++    // With no DRM device at all, a headless backend can still run on memory
++    // buffers. The compositor renders through surfaceless EGL in that case.
++    if (!primaryAllocator &&
++        std::ranges::any_of(implementations, [](const auto& i) { return i->type() == AQ_BACKEND_HEADLESS; })) {
++        log(AQ_LOG_WARNING, "No DRM device: using memory buffers for headless outputs");
++        primaryAllocator = CShmAllocator::create(self);
++    }
++
+     if (!primaryAllocator && (implementations.empty() || implementations.at(0)->type() != AQ_BACKEND_NULL)) {
+         log(AQ_LOG_CRITICAL, "Cannot open backend: no allocator available");
+         return false;

@@ -1,0 +1,111 @@
+diff --git a/src/Compositor.cpp b/src/Compositor.cpp
+index 63a5d77..46e9da2 100644
+--- a/src/Compositor.cpp
++++ b/src/Compositor.cpp
+@@ -318,12 +318,9 @@ void CCompositor::initServer(std::string socketName, int socketFd) {
+     option.backendType        = Aquamarine::eBackendType::AQ_BACKEND_HEADLESS;
+     option.backendRequestMode = Aquamarine::eBackendRequestMode::AQ_BACKEND_REQUEST_MANDATORY;
+     implementations.emplace_back(option);
+-    option.backendType        = Aquamarine::eBackendType::AQ_BACKEND_DRM;
+-    option.backendRequestMode = Aquamarine::eBackendRequestMode::AQ_BACKEND_REQUEST_IF_AVAILABLE;
+-    implementations.emplace_back(option);
+-    option.backendType        = Aquamarine::eBackendType::AQ_BACKEND_WAYLAND;
+-    option.backendRequestMode = Aquamarine::eBackendRequestMode::AQ_BACKEND_REQUEST_FALLBACK;
+-    implementations.emplace_back(option);
++    // This build only drives headless outputs that Wada captures. A Hyper-V
++    // guest still has hyperv_drm's framebuffer, which must not become the
++    // primary device: it has no render node and would force llvmpipe.
+ 
+     m_aqBackend = CBackend::create(implementations, options);
+ 
+diff --git a/src/render/OpenGL.cpp b/src/render/OpenGL.cpp
+index cb2801c..a6efe75 100644
+--- a/src/render/OpenGL.cpp
++++ b/src/render/OpenGL.cpp
+@@ -166,7 +166,10 @@ void CHyprOpenGLImpl::initEGL(bool gbm) {
+ 
+     attrs.push_back(EGL_NONE);
+ 
+-    m_eglDisplay = m_proc.eglGetPlatformDisplayEXT(gbm ? EGL_PLATFORM_GBM_KHR : EGL_PLATFORM_DEVICE_EXT, gbm ? m_gbmDevice : m_eglDevice, attrs.data());
++    if (m_surfaceless)
++        m_eglDisplay = m_proc.eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, attrs.data());
++    else
++        m_eglDisplay = m_proc.eglGetPlatformDisplayEXT(gbm ? EGL_PLATFORM_GBM_KHR : EGL_PLATFORM_DEVICE_EXT, gbm ? m_gbmDevice : m_eglDevice, attrs.data());
+     if (m_eglDisplay == EGL_NO_DISPLAY)
+         RASSERT(false, "EGL: failed to create a platform display");
+ 
+@@ -338,7 +341,19 @@ CHyprOpenGLImpl::CHyprOpenGLImpl() : m_drmFD(g_pCompositor->m_drmRenderNode.fd >
+     RASSERT(eglBindAPI(EGL_OPENGL_ES_API) != EGL_FALSE, "Couldn't bind to EGL's opengl ES API. This means your gpu driver f'd up. This is not a hyprland issue.");
+ 
+     bool success = false;
+-    if (EGLEXTENSIONS.contains("EXT_platform_device") || !m_proc.eglQueryDevicesEXT || !m_proc.eglQueryDeviceStringEXT) {
++
++    // No DRM device: a Hyper-V guest with GPU-P reaches the GPU through
++    // /dev/dxg, which Mesa's d3d12 driver only offers on the surfaceless
++    // platform. Outputs are memory buffers then, so nothing needs GBM.
++    if (m_drmFD < 0) {
++        RASSERT(EGLEXTENSIONS.contains("EGL_MESA_platform_surfaceless"), "No DRM device and EGL has no surfaceless platform");
++        LOG(Log::WARN, "EGL: no DRM device, using the surfaceless platform");
++        m_surfaceless = true;
++        success       = true;
++        initEGL(false);
++    }
++
++    if (!success && (EGLEXTENSIONS.contains("EXT_platform_device") || !m_proc.eglQueryDevicesEXT || !m_proc.eglQueryDeviceStringEXT)) {
+         m_eglDevice = eglDeviceFromDRMFD(m_drmFD);
+ 
+         if (m_eglDevice != EGL_NO_DEVICE_EXT) {
+diff --git a/src/render/OpenGL.hpp b/src/render/OpenGL.hpp
+index ffaa353..3cfe0a8 100644
+--- a/src/render/OpenGL.hpp
++++ b/src/render/OpenGL.hpp
+@@ -328,6 +328,7 @@ namespace Render::GL {
+         bool                    m_fp16Supported = false;
+ 
+         int                     m_drmFD = -1;
++        bool                    m_surfaceless = false;
+         std::string             m_extensions;
+ 
+         bool                    m_blend       = false;
+diff --git a/src/render/gl/GLRenderbuffer.cpp b/src/render/gl/GLRenderbuffer.cpp
+index efd0e73..9727c28 100644
+--- a/src/render/gl/GLRenderbuffer.cpp
++++ b/src/render/gl/GLRenderbuffer.cpp
+@@ -34,17 +34,28 @@ CGLRenderbuffer::CGLRenderbuffer(SP<Aquamarine::IBuffer> buffer, uint32_t format
+     CFramebufferBindingGuard bindings{g_pHyprOpenGL};
+     auto                     dma = buffer->dmabuf();
+ 
+-    m_image = g_pHyprOpenGL->createEGLImage(dma);
+-    if (m_image == EGL_NO_IMAGE_KHR) {
+-        LOG(Log::ERR, "rb: createEGLImage failed");
+-        return;
++    if (!dma.success && buffer->type() == Aquamarine::BUFFER_TYPE_SHM) {
++        // A memory buffer from a headless output with no DRM device. Its
++        // pixels are never shown: captures read the monitor's mirror
++        // texture, so plain GL storage is enough and nothing is read back.
++        glGenRenderbuffers(1, &m_rbo);
++        glBindRenderbuffer(GL_RENDERBUFFER, m_rbo);
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, buffer->size.x, buffer->size.y);
++        glBindRenderbuffer(GL_RENDERBUFFER, 0);
++        dma.format = buffer->shm().format;
++    } else {
++        m_image = g_pHyprOpenGL->createEGLImage(dma);
++        if (m_image == EGL_NO_IMAGE_KHR) {
++            LOG(Log::ERR, "rb: createEGLImage failed");
++            return;
++        }
++
++        glGenRenderbuffers(1, &m_rbo);
++        glBindRenderbuffer(GL_RENDERBUFFER, m_rbo);
++        g_pHyprOpenGL->m_proc.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER, m_image);
++        glBindRenderbuffer(GL_RENDERBUFFER, 0);
+     }
+ 
+-    glGenRenderbuffers(1, &m_rbo);
+-    glBindRenderbuffer(GL_RENDERBUFFER, m_rbo);
+-    g_pHyprOpenGL->m_proc.glEGLImageTargetRenderbufferStorageOES(GL_RENDERBUFFER, m_image);
+-    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+-
+     m_framebuffer = makeShared<CGLFramebuffer>();
+     glGenFramebuffers(1, &GLFB(m_framebuffer)->m_fb);
+     GLFB(m_framebuffer)->m_fbAllocated = true;

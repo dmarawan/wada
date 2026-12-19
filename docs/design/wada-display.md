@@ -62,23 +62,32 @@ for the GPU on the same surfaceless EGL path.
    [Bring up the guest in layers](hyperv-gpu-p.md#bring-up-the-guest-in-layers).
    Done when `wada-display gpu-probe` prints a D3D12 renderer and its
    1080p readback time. It refuses software renderers.
-2. **Aquamarine output backend.** Write an independent backend, not
-   ported code (see licensing below). One virtual output. Its swapchain
-   buffers are GL textures in a surfaceless EGL context, with no GBM. Frame
-   pacing follows the viewer's credit. After each frame, read the
-   damaged rectangles with `glReadPixels` in BGRA into a shared memory
-   ring that `wada-display` sends. The protocol and viewer stay as they
-   are.
-3. **Hyprland renderer without a DRM device.** When the backend has no
-   DRM fd, create the EGL display on the surfaceless platform. Turn off
-   dmabuf, DRM syncobj and direct scanout, and offer wl_shm formats only.
-   Clients that render with GL hand over shm buffers.
-4. **Packaging and CI.** Pin Aquamarine and Hyprland to the owner's
-   0.57.x. Install as separate `wada-hyprland` binaries, so native
-   Hyprland and its packages stay untouched, and start them only under
-   Hyper-V. In CI build in the Arch container and run the compositor on
-   llvmpipe surfaceless against the same round trip test as
-   `compositor_round_trip`.
+2. **Aquamarine output buffers.** Done in
+   [`aquamarine-shm-allocator.patch`](../../packaging/arch/wada-hyprland/aquamarine-shm-allocator.patch).
+   When no backend has a DRM fd and a headless backend is present, the
+   swapchains get memfd buffers instead of GBM ones. No new backend is
+   needed: the headless backend already makes virtual outputs, and
+   `wada-display session` already captures them with wlr-screencopy.
+3. **Hyprland renderer without a DRM device.** Done in
+   [`hyprland-headless-surfaceless.patch`](../../packaging/arch/wada-hyprland/hyprland-headless-surfaceless.patch).
+   Only the headless backend is requested, so `hyperv_drm` in the guest
+   never becomes the primary device. With no DRM fd the EGL display is
+   made on the surfaceless platform. Output buffers in memory get plain
+   GL renderbuffer storage and are never read back, because screencopy
+   draws from the monitor's mirror texture. Hyprland already drops
+   linux-dmabuf when it has no DRM device, so clients hand over wl_shm
+   buffers, and GL clients on d3d12 copy into them as they do under WSLg.
+4. **Packaging and CI.** Done in
+   [`packaging/arch/wada-hyprland`](../../packaging/arch/wada-hyprland/PKGBUILD).
+   It pins Hyprland 0.57.2 and Aquamarine 0.16.0, installs
+   `/usr/bin/wada-hyprland` and keeps the patched Aquamarine in
+   `/usr/lib/wada-hyprland`, so the system Hyprland is untouched. The
+   `wada-hyprland` workflow builds it in an Arch container and runs
+   `compositor_round_trip` against it on llvmpipe. Still to do: start it
+   in the guest instead of the session's own Hyprland, and rebuild it
+   whenever Arch rebuilds `hyprland`.
+   Known upstream bug: Hyprland 0.57.2 can crash at exit when a capture
+   session is still open, because the IPC socket is freed first.
 5. **Owner trial.** The measurements in the review gates below.
 
 Input keeps the virtual keyboard and pointer from `wada-display session`.
