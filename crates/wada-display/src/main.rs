@@ -32,6 +32,8 @@ mod grid;
 mod keymap;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(windows, test))]
+mod resize;
 #[cfg(windows)]
 mod viewer;
 #[cfg(target_os = "linux")]

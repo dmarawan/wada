@@ -338,16 +338,15 @@ fn display(
     mode: Mode,
     measure: bool,
 ) -> Result<()> {
+    use crate::resize::{Resize, fit};
+
     let mut graphics = device(hwnd)?;
     let mut recovering = false;
     let mut v = Session::new(Side::Viewer);
     // A reconnect starts at the window's current size.
-    let hello = match (measure, size(hwnd)?) {
-        (false, Some((w, h))) => Mode {
-            width: w.clamp(320, 1920),
-            height: h.clamp(200, 1080),
-            hz: mode.hz,
-        },
+    let mut previous = size(hwnd)?;
+    let hello = match (measure, previous) {
+        (false, Some(client)) => fit(client, mode.hz),
         _ => mode,
     };
     v.send(&mut stream, &Message::Hello(hello))?;
@@ -358,8 +357,7 @@ fn display(
         inside: false,
     };
     ACTIVE.store(true, Ordering::Relaxed);
-    let mut previous = size(hwnd)?;
-    let mut changed = None;
+    let mut resize = Resize::new(hello, Instant::now());
     let mut hidden = false;
     let mut start = Instant::now();
     let mut bytes = 0;
@@ -395,25 +393,21 @@ fn display(
             v.send(&mut stream, &Message::Visibility(true))?;
             hidden = false;
         }
-        if let (Some(mode), Some((w, h)), false) = (v.mode(), current, measure) {
+        if let (Some((w, h)), false) = (current, measure) {
             if previous != current {
                 previous = current;
-                changed = Some(Instant::now());
                 // Rescale the picture we have while the guest catches up.
                 if graphics.has_image() {
                     graphics.present(w, h)?;
                 }
             }
-            let desired = Mode {
-                width: w.clamp(320, 1920),
-                height: h.clamp(200, 1080),
-                hz: mode.hz,
-            };
+            let desired = fit((w, h), mode.hz);
             let msg = Message::Resize(desired);
-            let settled = changed.is_some_and(|t| t.elapsed() >= Duration::from_millis(150));
-            if desired != mode && settled && v.allows(&msg) {
+            if resize.settled(desired, Instant::now())
+                && v.mode() != Some(desired)
+                && v.allows(&msg)
+            {
                 v.send(&mut stream, &msg)?;
-                changed = None;
             }
         }
 
@@ -425,6 +419,10 @@ fn display(
             Message::Ready(_) | Message::Configured(_) => {
                 start = Instant::now();
                 bytes = 0;
+                input.inside = false;
+                if let Some(m) = v.mode() {
+                    println!("Guest output {}x{} at {} Hz", m.width, m.height, m.hz);
+                }
                 continue;
             }
             Message::Frame(f) => f,

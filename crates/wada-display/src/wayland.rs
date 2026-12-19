@@ -58,7 +58,7 @@ struct Capture {
 #[derive(Default)]
 struct State {
     outputs: Vec<Output>,
-    heads: Vec<(ZwlrOutputHeadV1, Option<String>)>,
+    heads: Vec<(ZwlrOutputHeadV1, Option<String>, bool)>,
     serial: Option<u32>,
     applied: Option<bool>,
     capture: Capture,
@@ -108,7 +108,7 @@ impl Dispatch<ZwlrOutputManagerV1, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_output_manager_v1::Event::Head { head } => s.heads.push((head, None)),
+            zwlr_output_manager_v1::Event::Head { head } => s.heads.push((head, None, false)),
             zwlr_output_manager_v1::Event::Done { serial } => s.serial = Some(serial),
             _ => (),
         }
@@ -129,11 +129,16 @@ impl Dispatch<ZwlrOutputHeadV1, ()> for State {
     ) {
         match event {
             zwlr_output_head_v1::Event::Name { name } => {
-                if let Some(h) = s.heads.iter_mut().find(|(h, _)| h == head) {
+                if let Some(h) = s.heads.iter_mut().find(|(h, ..)| h == head) {
                     h.1 = Some(name);
                 }
             }
-            zwlr_output_head_v1::Event::Finished => s.heads.retain(|(h, _)| h != head),
+            zwlr_output_head_v1::Event::Enabled { enabled } => {
+                if let Some(h) = s.heads.iter_mut().find(|(h, ..)| h == head) {
+                    h.2 = enabled != 0;
+                }
+            }
+            zwlr_output_head_v1::Event::Finished => s.heads.retain(|(h, ..)| h != head),
             _ => (),
         }
     }
@@ -491,6 +496,9 @@ impl Desktop {
     /// match the viewer's pixels.
     fn configure(&mut self, m: Mode) -> Result<()> {
         self.cancel();
+        // A cancelled damage copy may still have the old buffer. Never
+        // reuse it in another generation, even when restoring the same size.
+        self.buffer = None;
         let name = self.state.outputs[self.output].name.clone();
         for _ in 0..3 {
             self.queue.roundtrip(&mut self.state)?;
@@ -498,11 +506,22 @@ impl Desktop {
                 .state
                 .heads
                 .iter()
-                .find(|(_, n)| *n == name)
-                .map(|(h, _)| h.clone())
+                .find(|(_, n, _)| *n == name)
+                .map(|(h, ..)| h.clone())
                 .context("the output manager does not list the output")?;
             let serial = self.state.serial.context("no output manager serial")?;
             let config = self.heads.create_configuration(serial, &self.qh, ());
+            // wlr-output-management requires every head exactly once.
+            // Leave other enabled heads' properties untouched.
+            for (other, _, enabled) in &self.state.heads {
+                if *other != head {
+                    if *enabled {
+                        config.enable_head(other, &self.qh, ());
+                    } else {
+                        config.disable_head(other);
+                    }
+                }
+            }
             let entry = config.enable_head(&head, &self.qh, ());
             entry.set_custom_mode(m.width as i32, m.height as i32, m.hz as i32 * 1000);
             entry.set_scale(1.0);
@@ -708,7 +727,25 @@ impl Desktop {
         loop {
             if let Some(m) = session.pending().filter(|_| !session.outstanding()) {
                 self.configure(m)?;
+                // A mode event can precede the compositor's first buffer.
+                // Confirm only once we have the full new base in hand.
+                self.start_capture(1, 0);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let base = loop {
+                    if let Some(frame) = self.poll_capture(m)? {
+                        break frame;
+                    }
+                    ensure!(Instant::now() < deadline, "no frame after resize");
+                    self.pump(None, 100)?;
+                };
                 session.send(stream, &Message::Configured(m))?;
+                // A minimize can retire the last old-size frame with
+                // Refresh while Resize is pending. Wait for visibility
+                // and capture afresh in that case.
+                if session.credit().is_some() {
+                    session.send(stream, &Message::Frame(base))?;
+                }
+                continue;
             }
             let mode = session.mode().context("no output mode")?;
             let capturing = self.frame.as_ref().map(|(_, s, b)| (*s, *b));

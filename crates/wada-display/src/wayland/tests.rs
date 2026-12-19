@@ -83,18 +83,24 @@ fn compositor_round_trip() {
             v.send(&mut rx, &msg).unwrap();
         }
         // Resizing releases the held button and keys on the guest.
-        let m = Mode {
-            width: 800,
-            height: 600,
-            hz: 30,
-        };
-        v.send(&mut rx, &Message::Resize(m)).unwrap();
-        until(&mut v, &mut rx, |x| *x == Message::Configured(m));
-        let Message::Frame(f) = until(&mut v, &mut rx, |x| matches!(x, Message::Frame(_))) else {
-            unreachable!()
-        };
-        assert_eq!(f.rects, [m.screen()]);
-        v.send(&mut rx, &Message::Ack(f.sequence)).unwrap();
+        // Include an odd client size and restore before the compositor
+        // gets any further damage. Each generation needs its own base.
+        for (width, height) in [(800, 600), (1920, 1080), (1365, 767), (640, 400)] {
+            let m = Mode {
+                width,
+                height,
+                hz: 60,
+            };
+            v.send(&mut rx, &Message::Resize(m)).unwrap();
+            until(&mut v, &mut rx, |x| *x == Message::Configured(m));
+            let Message::Frame(f) = v.receive(&mut rx).unwrap() else {
+                unreachable!()
+            };
+            assert_eq!((f.sequence, f.base), (1, 0));
+            assert_eq!(f.rects, [m.screen()]);
+            assert_eq!(f.pixels.len(), (width * height * 4) as usize);
+            v.send(&mut rx, &Message::Ack(f.sequence)).unwrap();
+        }
         v.send(&mut rx, &Message::Close).unwrap();
     });
     desktop.serve(tx).unwrap();
