@@ -86,6 +86,51 @@ pub fn pointer(mode: Mode, width: u32, height: u32, x: i32, y: i32) -> Option<(u
     Some((gx as u32, gy as u32))
 }
 
+/// Only keys that Windows would otherwise take. Suppressing Super
+/// itself lets the other half of the chord use ordinary window messages.
+/// Remember which releases we owe even if Alt or Ctrl comes up first.
+pub fn shortcut(held: &mut u8, vk: u32, pressed: bool, alt: bool, ctrl: bool) -> Option<u16> {
+    let (mask, code, capture) = match vk {
+        0x5b => (1, 125, true),      // left Super
+        0x5c => (2, 126, true),      // right Super
+        0x09 => (4, 15, alt),        // Tab
+        0x1b => (8, 1, alt || ctrl), // Escape
+        _ => return None,
+    };
+    if *held & mask == 0 && !(pressed && capture) {
+        return None;
+    }
+    if pressed {
+        *held |= mask;
+    } else {
+        *held &= !mask;
+    }
+    Some(code)
+}
+
+#[test]
+fn only_desktop_shortcuts_bypass_window_messages() {
+    let mut held = 0;
+    for (vk, code, alt, ctrl) in [
+        (0x5b, 125, false, false),
+        (0x5c, 126, false, false),
+        (9, 15, true, false),
+        (27, 1, true, false),
+        (27, 1, false, true),
+    ] {
+        assert_eq!(shortcut(&mut held, vk, true, alt, ctrl), Some(code));
+        assert_eq!(shortcut(&mut held, vk, false, false, false), Some(code));
+        assert_eq!(shortcut(&mut held, vk, false, false, false), None);
+    }
+    for vk in [9, 27, 65, 0x7b] {
+        assert_eq!(shortcut(&mut held, vk, true, false, false), None);
+    }
+    for vk in [0x2e, 0x73] {
+        assert_eq!(shortcut(&mut held, vk, true, true, true), None);
+    }
+    assert_eq!(held, 0);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

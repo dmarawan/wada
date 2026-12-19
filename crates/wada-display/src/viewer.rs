@@ -1,4 +1,5 @@
 mod graphics;
+mod shortcuts;
 use anyhow::{Context, Result, ensure};
 use graphics::Graphics;
 use std::{
@@ -35,7 +36,7 @@ use windows::{
 };
 
 /// What the window saw, in the order it saw it. Only the focused window
-/// gets keyboard and mouse messages, and the viewer installs no hooks.
+/// gets input, including the shortcuts Windows normally consumes.
 enum Event {
     Focus(bool),
     Key { code: u16, pressed: bool },
@@ -89,17 +90,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     unsafe {
         match msg {
             WM_DESTROY => {
+                shortcuts::release();
                 PostQuitMessage(0);
                 return LRESULT(0);
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 if msg == WM_KILLFOCUS {
+                    shortcuts::release();
                     let _ = ReleaseCapture();
                 }
                 post(Event::Focus(msg == WM_SETFOCUS));
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
                 let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                // F12 stays local even if a hook cannot intercept shortcuts.
+                if w.0 == usize::from(windows::Win32::UI::Input::KeyboardAndMouse::VK_F12.0) {
+                    if pressed {
+                        shortcuts::release();
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    return LRESULT(0);
+                }
                 // Bit 30 marks auto-repeat. The guest repeats keys itself.
                 let repeat = l.0 >> 30 & 1 == 1;
                 let scan = (l.0 >> 16 & 0xff) as u8;
@@ -169,7 +180,7 @@ fn window(mode: Mode, visible: bool) -> Result<HWND> {
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class.lpszClassName,
-            w!("Wada display"),
+            w!("Wada display — F12 releases keyboard and minimizes"),
             style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -377,6 +388,7 @@ fn display(
             input.handle(m, &mut v, &mut stream, hwnd)?;
         }
         input.sync(&mut v, &mut stream)?;
+        shortcuts::INTERACTIVE.store(v.focused(), Ordering::Release);
 
         let current = size(hwnd)?;
         if hidden && current.is_some() && v.allows(&Message::Visibility(true)) {
@@ -517,6 +529,7 @@ pub fn run() -> Result<()> {
                 mode,
                 measure,
             );
+            shortcuts::INTERACTIVE.store(false, Ordering::Release);
             ACTIVE.store(false, Ordering::Relaxed);
             worker_watch.mark(false);
             if measure {
@@ -531,6 +544,7 @@ pub fn run() -> Result<()> {
     });
     // SAFETY: Only the creating thread pumps messages for this window.
     unsafe {
+        let _shortcuts = shortcuts::Guard;
         let mut msg = MSG::default();
         while !worker.is_finished() {
             ensure!(!watch.stalled(), "display connection stalled");
@@ -541,6 +555,7 @@ pub fn run() -> Result<()> {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            shortcuts::sync(hwnd)?;
             thread::sleep(Duration::from_millis(5));
         }
     }

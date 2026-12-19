@@ -36,7 +36,7 @@ The [existing VM console](windows-host-hyperv.md#display) remains available.
 The owner has reached Hyprland 0.57.2 on `hyperv_drm` with llvmpipe.
 The [GPU-P results](hyperv-gpu-p.md#results) establish DKMS builds and
 driver package availability. GPU composition, readback speed and end-to-end
-latency on the GTX 1650 remain unmeasured.
+latency remain unmeasured.
 
 ## First version: stock Hyprland
 
@@ -323,8 +323,24 @@ by the displayed content dimensions, then scale and clamp into the guest
 pixel range. In a 1600×1000 window a 1280×720 output occupies 1600×900
 with 50-pixel top and bottom bars. The center maps to (640, 360).
 
-Forward input only while the Wada window has focus. Never use global input
-hooks. Map physical key transitions, including extended scan codes, through
+Forward input only while the Wada window has focus. Windows consumes
+Super and task switching before ordinary window dispatch. The sole
+exception to the ban on global input hooks is a Windows
+[`WH_KEYBOARD_LL`](https://learn.microsoft.com/windows/win32/winmsg/lowlevelkeyboardproc)
+hook on the viewer UI thread while the connected viewer has keyboard
+focus. Check foreground, focus, visibility and session permission again
+before reading each event. Suppress only left/right Super, Alt+Tab,
+Alt+Esc and Ctrl+Esc and their matching releases. Other keys use normal
+window messages. Pass injected events down the hook chain. Never log
+keys or perform network I/O in the callback. Windows secure attention
+and Alt+F4 stay local.
+
+The title advertises **F12** to release the keyboard and minimize.
+Unhook on escape, focus loss, disconnect and exit. The guest releases
+held keys through the existing focus and disconnect paths. A hook
+failure must never expand capture to another window.
+
+Map physical key transitions, including extended scan codes, through
 a tested Windows-to-evdev map. Let the guest keyboard layout and repeat
 logic interpret them. Forward absolute motion, buttons and wheel events
 to the virtual seat. Draw the cursor once in the guest and hide the host
@@ -388,7 +404,7 @@ adding a second in-flight frame, asynchronous pixel buffers or a codec.
    common clients, lock and recovery. Reboot without display mode and
    verify the stock session and package files are unchanged.
 4. **Owner hardware trial.** Compare VMConnect with llvmpipe and Wada
-   display at matched sizes on the GTX 1650. Record idle, typing, window
+   display at matched sizes. Record idle, typing, window
    drags, terminal scrolling and full-screen video at 720p and 1080p.
    Report damage fraction, bytes/s, CPU and GPU load, presented fps,
    dropped updates and p50/p95 frame and input latency. Use local clocks
