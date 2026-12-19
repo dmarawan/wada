@@ -10,7 +10,12 @@ mod wire;
 
 pub const PORT: u32 = 0x5741_4441;
 pub const MAX_RECTS: usize = 64;
-pub const MAX_FRAME: usize = 20 + MAX_RECTS * 16 + 1920 * 1080 * 4;
+// Bound allocation by area so portrait and ultrawide modes share the
+// same budget. The edge limit also bounds texture and row dimensions.
+pub const MAX_EDGE: u32 = 8192;
+pub const MAX_PIXELS: u32 = 3840 * 2160;
+pub const MAX_HZ: u32 = 240;
+pub const MAX_FRAME: usize = 20 + MAX_RECTS * 16 + MAX_PIXELS as usize * 4;
 /// evdev key codes a keyboard can send. Buttons have their own range.
 pub const KEYS: std::ops::RangeInclusive<u16> = 1..=0xff;
 /// BTN_LEFT through BTN_TASK.
@@ -38,9 +43,10 @@ pub struct Mode {
 
 impl Mode {
     fn validate(self) -> Result<()> {
-        if !(320..=1920).contains(&self.width)
-            || !(200..=1080).contains(&self.height)
-            || !(1..=60).contains(&self.hz)
+        if !(320..=MAX_EDGE).contains(&self.width)
+            || !(200..=MAX_EDGE).contains(&self.height)
+            || self.width * self.height > MAX_PIXELS
+            || !(1..=MAX_HZ).contains(&self.hz)
         {
             return Err(Invalid("output mode"));
         }
@@ -360,7 +366,7 @@ impl Session {
             {
                 return Err(Invalid("rectangle bounds"));
             }
-            // The subtraction checks above bound every endpoint by 1920×1080.
+            // The subtraction checks above bound each endpoint by MAX_EDGE.
             for p in &rects[..i] {
                 if p.x < r.x + r.width
                     && r.x < p.x + p.width

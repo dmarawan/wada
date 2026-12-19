@@ -187,6 +187,35 @@ fn window(mode: Mode, visible: bool) -> Result<HWND> {
     }
 }
 
+// Query the display containing the largest area of this window, even
+// after a move that leaves the client size unchanged. Never change the
+// Windows mode. 0 and 1 are driver defaults, not useful refresh rates.
+fn refresh(hwnd: HWND) -> u32 {
+    use windows::Win32::Graphics::Gdi::*;
+    let mut monitor = MONITORINFOEXW::default();
+    monitor.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    // SAFETY: Both structures have the requested sizes. The device
+    // name is owned by monitor until the query returns.
+    unsafe {
+        let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(handle, &mut monitor.monitorInfo).as_bool()
+            && EnumDisplaySettingsW(
+                windows::core::PCWSTR(monitor.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+            .as_bool()
+        {
+            return mode.dmDisplayFrequency;
+        }
+    }
+    60
+}
+
 fn size(hwnd: HWND) -> Result<Option<(u32, u32)>> {
     let mut r = RECT::default();
     // SAFETY: Only query the window and check errors if it was closed.
@@ -333,9 +362,11 @@ fn display(
     let mut recovering = false;
     let mut v = Session::new(Side::Viewer);
     // A reconnect starts at the window's current size.
+    let mut hz = if measure { mode.hz } else { refresh(hwnd) };
+    let mut sampled = Instant::now();
     let mut previous = size(hwnd)?;
     let hello = match (measure, previous) {
-        (false, Some(client)) => fit(client, mode.hz),
+        (false, Some(client)) => fit(client, hz),
         _ => mode,
     };
     v.send(&mut stream, &Message::Hello(hello))?;
@@ -389,7 +420,12 @@ fn display(
                     graphics.present(w, h)?;
                 }
             }
-            let desired = fit((w, h), mode.hz);
+            // Display enumeration can be expensive on the presentation path.
+            if sampled.elapsed() >= Duration::from_millis(500) {
+                hz = refresh(hwnd);
+                sampled = Instant::now();
+            }
+            let desired = fit((w, h), hz);
             let msg = Message::Resize(desired);
             if resize.settled(desired, Instant::now())
                 && v.mode() != Some(desired)

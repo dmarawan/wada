@@ -17,7 +17,7 @@ the window has focus. Closing it must leave Linux and its disk running.
 | Accept one display connection from the selected VM on Windows | Reuse the disk listener's peer VM ID check. The viewer opens without a pairing prompt. |
 | Send changed pixels inline over a dedicated Hyper-V socket | A regular Hyper-V VM lacks WSLg's shared framebuffer infrastructure. Raw pixels give us a lossless reference and measurable costs. |
 | Retain the desktop in a D3D11 texture in an unelevated Windows presenter | Damage can update part of the image even when the next swapchain buffer has undefined contents. |
-| Start with one SDR output, 1280×720 at up to 60 Hz, capped at 1920×1080 | Make bandwidth, latency and memory bounded before adding codecs or monitors. |
+| Follow the client area and monitor rate for one SDR output within a 4K pixel budget | Make bandwidth, latency and memory bounded before adding codecs or monitors. |
 
 ```text
 Linux guest                                            Windows host
@@ -110,7 +110,7 @@ window through `wada-hyprland`. What it showed, as work for the next patch:
    session entry. Shipping the entry and its script in the `wada` package
    (owned and removed by pacman) would end that, and would let the
    profile.d script that exports d3d12 for the whole session go.
-3. **Refresh and lag.** The stream is capped at 60 Hz and 1920×1080 by the
+3. **Refresh and lag.** The original stream was capped at 60 Hz and 1920×1080 by the
    first-prototype decision, and it felt behind. Measure frame age end to
    end first, then follow the host monitor's rate and size.
 4. **Resize and maximize.** Maximizing must send Resize and have the guest
@@ -284,13 +284,14 @@ the display connection on malformed input or a truncated message.
 | Focus / Key / Pointer / Button / Wheel | Windows → Linux | Process in stream order, only for the active output and focused seat. |
 | Close | Either | End presentation, release input and invalidate frame history. EOF has the same effect. |
 
-- Allow 320–1920 pixels wide and 200–1080 high at 1–60 Hz. Each rectangle
+- Allow 320–8192 pixels wide and 200–8192 high at 1–240 Hz,
+  with at most 8,294,400 pixels total. Each rectangle
   has four u32 fields for left, top, width and height in output pixels.
   Use top-left origin, nonempty, disjoint, in-bounds rectangles and opaque
   BGRX8 in SDR. Limit the count to 64. Fall back to a full frame when
   fragmentation exceeds the limit. An idle output sends no frames.
 - Cap control payloads at 256 bytes and frame payloads at
-  20 + 64 × 16 + 1920 × 1080 × 4 = **8,295,444 bytes**. Check all additions,
+  20 + 64 × 16 + 3840 × 2160 × 4 = **33,178,644 bytes**. Check all additions,
   products, bounds, exact byte counts and sequence increments before use.
   Bound queues and rates independently of message size. Coalesce motion
   and resize requests. On input queue exhaustion release the seat and
@@ -314,6 +315,16 @@ the display connection on malformed input or a truncated message.
   blocked pixel writes.
 
 ## Input, resize and disconnect
+
+The viewer queries the monitor with the largest window overlap and
+samples its current integer refresh rate twice per second. Use 60 Hz
+if Windows reports an unspecified rate. Scale oversized client areas
+proportionally into the pixel budget. Keep one frame in flight. The
+requested refresh sets a pacing target, never a promise of delivered fps.
+The [diskless baseline](https://github.com/dmarawan/wada/actions/runs/50504840864/job/155836611382)
+already measured 64.61 ms median age for full 1080p frames versus
+15.80 ms for damage updates. Watch full-frame throughput on real sessions.
+Use matching guest and viewer builds for modes beyond the original cap.
 
 Use Windows client-area physical pixels with per-monitor DPI awareness.
 Debounce live resize, retain the last confirmed geometry while stretching

@@ -85,12 +85,15 @@ fn compositor_round_trip() {
         // Resizing releases the held button and keys on the guest.
         // Include an odd client size and restore before the compositor
         // gets any further damage. Each generation needs its own base.
-        for (width, height) in [(800, 600), (1920, 1080), (1365, 767), (640, 400)] {
-            let m = Mode {
-                width,
-                height,
-                hz: 60,
-            };
+        for (width, height, hz) in [
+            (800, 600, 60),
+            (1920, 1080, 60),
+            (2560, 1440, 120),
+            (2560, 1440, 144),
+            (1365, 767, 60),
+            (640, 400, 60),
+        ] {
+            let m = Mode { width, height, hz };
             v.send(&mut rx, &Message::Resize(m)).unwrap();
             until(&mut v, &mut rx, |x| *x == Message::Configured(m));
             let Message::Frame(f) = v.receive(&mut rx).unwrap() else {
