@@ -2,17 +2,19 @@
 # Runs in an archlinux container: builds the package, then serves its
 # headless output through the guest side of the Wada display. llvmpipe
 # stands in for the GPU on the same surfaceless EGL path.
-# Expects the repository at /src and the wada-display test binary at
-# /wada-display-test.
 set -euo pipefail
-
-pacman -Syu --noconfirm --needed base-devel git hyprland libxkbcommon \
-    cmake glaze hyprland-protocols hyprwayland-scanner ninja wayland-protocols xorgproto
 useradd -m builder
-cp -r /src/packaging/arch/wada-hyprland /home/builder/pkg
-chown -R builder /home/builder/pkg
-su builder -c 'cd ~/pkg && makepkg --noconfirm'
-pacman -U --noconfirm /home/builder/pkg/wada-hyprland-*.pkg.tar.zst
+# Keep the pacman name the same so switching flavours replaces the old
+# files. Distinguish the two archives on the release page.
+if ! compgen -G "/packages/wada-hyprland-$1-*.pkg.tar.zst" >/dev/null; then
+    cp -r /recipe /home/builder/pkg
+    chown -R builder /home/builder/pkg
+    su builder -c 'cd ~/pkg && makepkg --noconfirm'
+    package=(/home/builder/pkg/wada-hyprland-*.pkg.tar.zst)
+    cp "${package[0]}" "/packages/wada-hyprland-$1-${package[0]##*/wada-hyprland-}"
+fi
+pacman -U --noconfirm /packages/wada-hyprland-"$1"-*.pkg.tar.zst
+wada-hyprland --version
 
 su builder -c '
 set -euo pipefail

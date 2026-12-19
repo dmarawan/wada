@@ -63,8 +63,13 @@ jobs:
           path: dist/*.pkg.tar.zst
           if-no-files-found: error
 
-  # The guest's GPU stack: the dxgkrnl module source and the headless
-  # Hyprland for the Wada display. wada-hyprland takes about 20 minutes.
+  # The package workflow already tests packaging PRs. Reuse that build
+  # on tags and manual releases so we publish exactly what it tested.
+  hyprland:
+    if: github.event_name != 'pull_request'
+    needs: version
+    uses: ./.github/workflows/wada-hyprland.yml
+
   arch-gpu:
     needs: version
     runs-on: ubuntu-latest
@@ -76,19 +81,16 @@ jobs:
     steps:
       - name: Install Arch build tools
         run: |
-          pacman -Syu --noconfirm --needed base-devel git dkms hyprland \
-            cmake glaze hyprland-protocols hyprwayland-scanner ninja wayland-protocols xorgproto
+          pacman -Syu --noconfirm --needed base-devel git dkms
       - uses: actions/checkout@v4
-      - name: Build the packages as an unprivileged user
+      - name: Build the GPU driver package as an unprivileged user
         run: |
           useradd -m builder
-          mkdir -p "$GITHUB_WORKSPACE/dist"
-          for p in dxgkrnl-dkms wada-hyprland; do
-            cp -r "packaging/arch/$p" "/home/builder/$p"
-            chown -R builder:builder "/home/builder/$p"
-            (cd "/home/builder/$p" && runuser -u builder -- makepkg --noconfirm)
-            cp "/home/builder/$p"/*.pkg.tar.zst "$GITHUB_WORKSPACE/dist/"
-          done
+          cp -r packaging/arch/dxgkrnl-dkms /home/builder/pkg
+          chown -R builder:builder /home/builder/pkg
+          (cd /home/builder/pkg && runuser -u builder -- makepkg --noconfirm)
+          mkdir dist
+          cp /home/builder/pkg/*.pkg.tar.zst dist/
       - uses: actions/upload-artifact@v4
         with:
           name: arch-gpu
@@ -117,7 +119,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [version, arch, arch-gpu, windows]
+    needs: [version, arch, arch-gpu, hyprland, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
