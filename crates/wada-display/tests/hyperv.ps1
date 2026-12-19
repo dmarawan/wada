@@ -28,6 +28,9 @@ try {
     if (-not $process.WaitForExit(120000)) { throw "Viewer timed out, VM state $((Get-VM -Id $vm.Id).State)" }
     if ($process.ExitCode -ne 0) { throw "Viewer exited with $($process.ExitCode)" }
     foreach ($size in '1280x720','1920x1080') {
+        if (@(Select-String -Path $log -SimpleMatch "$size frame age").Count -ne 2) {
+            throw "Missing $size frame age measurements"
+        }
         foreach ($phase in 'full','damage') {
             if (-not (Select-String -Path $log -SimpleMatch "$size ${phase}: 120 frames")) {
                 throw "Missing $size $phase measurement"

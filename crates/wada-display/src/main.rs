@@ -1,6 +1,8 @@
 //! Standalone display probe. No enrollment, disk access or Hyprland.
 use anyhow::Result;
 
+mod timing;
+
 const PHASE: u64 = 120;
 
 fn report(

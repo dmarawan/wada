@@ -67,6 +67,8 @@ pub struct Rect {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
+    /// Guest monotonic time. Only carried on calibrated connections.
+    pub captured_ns: u64,
     pub sequence: u64,
     pub base: u64,
     pub rects: Vec<Rect>,
@@ -75,6 +77,8 @@ pub struct Frame {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
+    Clock,
+    ClockReply(u64),
     Hello(Mode),
     Ready(Mode),
     Frame(Frame),
@@ -103,6 +107,8 @@ pub enum Side {
 #[derive(Debug, Clone)]
 pub struct Session {
     side: Side,
+    samples: u8,
+    clock_pending: bool,
     generation: u64,
     mode: Option<Mode>,
     requested: Option<Mode>,
@@ -125,6 +131,8 @@ impl Session {
     pub fn new(side: Side) -> Self {
         Self {
             side,
+            samples: 0,
+            clock_pending: false,
             generation: 0,
             mode: None,
             requested: None,
@@ -196,7 +204,7 @@ impl Session {
         let generation = self.generation_for(kind, self.side)?;
         let mut next = self.clone();
         next.apply(msg, generation)?;
-        wire::write(sink, msg, generation)?;
+        wire::write(sink, msg, generation, self.timed())?;
         *self = next;
         Ok(())
     }
@@ -206,7 +214,7 @@ impl Session {
             Side::Viewer => Side::Guest,
             Side::Guest => Side::Viewer,
         };
-        let (kind, len, generation) = wire::header(source)?;
+        let (kind, len, generation) = wire::header(source, self.timed())?;
         if generation != self.generation_for(kind, peer)? {
             return Err(Invalid("generation"));
         }
@@ -221,7 +229,15 @@ impl Session {
         let running = self.mode.is_some();
         let viewer = side == Side::Viewer;
         let allowed = match kind {
-            Hello => viewer && !running && self.requested.is_none(),
+            Clock => {
+                viewer
+                    && !running
+                    && self.requested.is_none()
+                    && !self.clock_pending
+                    && self.samples < 8
+            }
+            ClockReply => !viewer && self.clock_pending,
+            Hello => viewer && !running && self.requested.is_none() && !self.clock_pending,
             Ready => !viewer && !running && self.requested.is_some(),
             Frame => !viewer && self.credit().is_some(),
             Ack => viewer && self.outstanding && self.visible,
@@ -249,6 +265,11 @@ impl Session {
 
     fn apply(&mut self, msg: &Message, generation: u64) -> Result<()> {
         match msg {
+            Message::Clock => self.clock_pending = true,
+            Message::ClockReply(_) => {
+                self.clock_pending = false;
+                self.samples += 1;
+            }
             Message::Hello(mode) | Message::Resize(mode) => {
                 mode.validate()?;
                 self.requested = Some(*mode);
@@ -329,6 +350,10 @@ impl Session {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn timed(&self) -> bool {
+        self.samples > 0
     }
 
     fn release(&mut self) {

@@ -281,6 +281,7 @@ fn warp_retains_pixels_across_flips_and_rejects_a_delta_after_loss() -> Result<(
     let hwnd = super::window(mode, false)?;
     let mut gpu = Graphics::new(hwnd, D3D_DRIVER_TYPE_WARP)?;
     let mut full = Frame {
+        captured_ns: 0,
         sequence: 1,
         base: 0,
         rects: vec![mode.screen()],
@@ -290,6 +291,7 @@ fn warp_retains_pixels_across_flips_and_rejects_a_delta_after_loss() -> Result<(
     gpu.present(320, 200)?;
     assert_eq!(gpu.readback()?, full.pixels);
     let delta = Frame {
+        captured_ns: 0,
         sequence: 2,
         base: 1,
         rects: vec![

@@ -21,6 +21,8 @@ pub(super) enum Kind {
     Button,
     Wheel,
     Close,
+    Clock,
+    ClockReply,
 }
 
 impl Message {
@@ -40,6 +42,8 @@ impl Message {
             Self::Button { .. } => Kind::Button,
             Self::Wheel { .. } => Kind::Wheel,
             Self::Close => Kind::Close,
+            Self::Clock => Kind::Clock,
+            Self::ClockReply(_) => Kind::ClockReply,
         }
     }
 }
@@ -50,7 +54,7 @@ fn take<const N: usize>(src: &mut impl Read) -> Result<[u8; N]> {
     Ok(buf)
 }
 
-pub(super) fn header(src: &mut impl Read) -> Result<(Kind, usize, u64)> {
+pub(super) fn header(src: &mut impl Read, timed: bool) -> Result<(Kind, usize, u64)> {
     let mut h = &take::<16>(src)?[..];
     if u16::from_le_bytes(take(&mut h)?) != VERSION {
         return Err(Invalid("version"));
@@ -70,10 +74,13 @@ pub(super) fn header(src: &mut impl Read) -> Result<(Kind, usize, u64)> {
         12 => Kind::Button,
         13 => Kind::Wheel,
         14 => Kind::Close,
+        15 => Kind::Clock,
+        16 => Kind::ClockReply,
         _ => return Err(Invalid("type")),
     };
     let len = u32::from_le_bytes(take(&mut h)?) as usize;
     let valid = match kind {
+        Kind::Frame if timed => (48..=MAX_FRAME + 8).contains(&len),
         Kind::Frame => (40..=MAX_FRAME).contains(&len),
         Kind::Hello | Kind::Ready | Kind::Resize | Kind::Configured => len == 12,
         Kind::Ack | Kind::Refresh => len == 8,
@@ -81,7 +88,8 @@ pub(super) fn header(src: &mut impl Read) -> Result<(Kind, usize, u64)> {
         Kind::Key | Kind::Button => len == 3,
         Kind::Pointer => len == 8,
         Kind::Wheel => len == 5,
-        Kind::Close => len == 0,
+        Kind::Close | Kind::Clock => len == 0,
+        Kind::ClockReply => len == 8,
     };
     if !valid {
         return Err(Invalid("payload length"));
@@ -138,7 +146,14 @@ pub(super) fn read(
         Kind::Ack => Message::Ack(u64::from_le_bytes(take(src)?)),
         Kind::Refresh => Message::Refresh(u64::from_le_bytes(take(src)?)),
         Kind::Close => Message::Close,
+        Kind::Clock => Message::Clock,
+        Kind::ClockReply => Message::ClockReply(u64::from_le_bytes(take(src)?)),
         Kind::Frame => {
+            let (captured_ns, len) = if state.timed() {
+                (u64::from_le_bytes(take(src)?), len - 8)
+            } else {
+                (0, len)
+            };
             let sequence = u64::from_le_bytes(take(src)?);
             let base = u64::from_le_bytes(take(src)?);
             let count = u32::from_le_bytes(take(src)?) as usize;
@@ -159,6 +174,7 @@ pub(super) fn read(
             let mut pixels = vec![0; bytes];
             src.read_exact(&mut pixels)?;
             Message::Frame(Frame {
+                captured_ns,
                 sequence,
                 base,
                 rects,
@@ -168,7 +184,12 @@ pub(super) fn read(
     })
 }
 
-pub(super) fn write(dst: &mut impl Write, msg: &Message, generation: u64) -> Result<()> {
+pub(super) fn write(
+    dst: &mut impl Write,
+    msg: &Message,
+    generation: u64,
+    timed: bool,
+) -> Result<()> {
     // The frame has already passed the geometry and length checks. Keep the
     // small fields together without copying multi-megabyte pixel payloads.
     let mut buf = Vec::with_capacity(64);
@@ -197,8 +218,12 @@ pub(super) fn write(dst: &mut impl Write, msg: &Message, generation: u64) -> Res
             buf.push(u8::from(*horizontal));
             buf.extend(value.to_le_bytes());
         }
-        Message::Close => (),
+        Message::Close | Message::Clock => (),
+        Message::ClockReply(t) => buf.extend(t.to_le_bytes()),
         Message::Frame(f) => {
+            if timed {
+                buf.extend(f.captured_ns.to_le_bytes());
+            }
             buf.extend(f.sequence.to_le_bytes());
             buf.extend(f.base.to_le_bytes());
             buf.extend((f.rects.len() as u32).to_le_bytes());
