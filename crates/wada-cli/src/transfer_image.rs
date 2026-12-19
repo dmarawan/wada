@@ -4,8 +4,8 @@
 //! ("Invalid Parameter", nothing in the event log), while the same disk
 //! formatted on a Windows runner. Building the file system here takes the
 //! Windows storage stack out of the step: the script then only converts the
-//! file with Convert-VHD. The volume fills the whole disk, with no partition
-//! table, which is enough for the guest's udev rule on the WADAGPU label.
+//! file with Convert-VHD. One MBR partition holds the volume, so Windows and
+//! Linux both see it, and the guest's udev rule finds it by its label.
 
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
@@ -74,18 +74,24 @@ pub fn write(out: &Path, label: &str, items: &[Item]) -> Result<()> {
         .truncate(true)
         .open(out)
         .with_context(|| format!("creating {}", out.display()))?;
-    disk.set_len(size)?;
+    disk.set_len(START + size)?;
     fatfs::format_volume(
-        &mut disk,
+        Part::new(&mut disk, size),
         fatfs::FormatVolumeOptions::new()
             .fat_type(fatfs::FatType::Fat32)
             .bytes_per_cluster(cluster as u32)
+            .total_sectors((size / 512) as u32)
             .volume_label(label),
     )
     .context("making the FAT32 file system")?;
-    disk.seek(SeekFrom::Start(0))?;
+    // fatfs writes 0 hidden sectors; Windows reads this field as the
+    // volume's offset on the disk. In the boot sector and its FAT32 backup.
+    for sector in [0, 6] {
+        disk.seek(SeekFrom::Start(START + sector * 512 + 0x1C))?;
+        disk.write_all(&((START / 512) as u32).to_le_bytes())?;
+    }
     {
-        let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new())
+        let fs = fatfs::FileSystem::new(Part::new(&mut disk, size), fatfs::FsOptions::new())
             .context("opening the new file system")?;
         {
             let root = fs.root_dir();
@@ -110,8 +116,10 @@ pub fn write(out: &Path, label: &str, items: &[Item]) -> Result<()> {
         }
         fs.unmount().context("closing the file system")?;
     }
+    disk.seek(SeekFrom::Start(0))?;
+    disk.write_all(&mbr(size))?;
     disk.seek(SeekFrom::End(0))?;
-    disk.write_all(&footer(size, unix_now()))?;
+    disk.write_all(&footer(START + size, unix_now()))?;
     disk.sync_all()?;
     Ok(())
 }
@@ -169,7 +177,83 @@ fn walk(dir: &Path, dest: &str, out: &mut Vec<(String, PathBuf, u64)>) -> Result
     Ok(())
 }
 
-type Dir<'a, 'b> = fatfs::Dir<'a, &'b mut File>;
+type Dir<'a, 'b> = fatfs::Dir<'a, Part<'b>>;
+
+/// Where the partition starts: 1 MiB, as Windows aligns it.
+const START: u64 = MIB;
+
+/// The partition's bytes, seen from its start.
+pub struct Part<'a> {
+    disk: &'a mut File,
+    len: u64,
+    pos: u64,
+}
+
+impl<'a> Part<'a> {
+    fn new(disk: &'a mut File, len: u64) -> Self {
+        Part { disk, len, pos: 0 }
+    }
+}
+
+impl io::Read for Part<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min((self.len - self.pos.min(self.len)) as usize);
+        self.disk.seek(SeekFrom::Start(START + self.pos))?;
+        let n = self.disk.read(&mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl Write for Part<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = buf.len().min((self.len - self.pos.min(self.len)) as usize);
+        if n == 0 && !buf.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "past the partition's end",
+            ));
+        }
+        self.disk.seek(SeekFrom::Start(START + self.pos))?;
+        let n = self.disk.write(&buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.disk.flush()
+    }
+}
+
+impl Seek for Part<'_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        let pos = match to {
+            SeekFrom::Start(p) => Some(p),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+        };
+        self.pos = pos
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
+        Ok(self.pos)
+    }
+}
+
+/// A master boot record with one FAT32 (LBA) partition at [`START`].
+fn mbr(size: u64) -> [u8; 512] {
+    let mut m = [0u8; 512];
+    // Disk signature: Windows wants one to mount the disk.
+    m[440..444].copy_from_slice(&0x5741_4441u32.to_le_bytes());
+    let e = &mut m[446..462];
+    // CHS fields say "use LBA".
+    e[1..4].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    e[4] = 0x0C;
+    e[5..8].copy_from_slice(&[0xFE, 0xFF, 0xFF]);
+    e[8..12].copy_from_slice(&((START / 512) as u32).to_le_bytes());
+    e[12..16].copy_from_slice(&((size / 512) as u32).to_le_bytes());
+    m[510] = 0x55;
+    m[511] = 0xAA;
+    m
+}
 
 fn make_dirs<'a, 'b>(root: &Dir<'a, 'b>, path: &str) -> Result<Dir<'a, 'b>> {
     let mut dir = root.clone();
@@ -288,8 +372,14 @@ mod tests {
             len - 512
         );
 
+        let mut mbr = [0u8; 512];
         disk.seek(SeekFrom::Start(0)).unwrap();
-        let fs = fatfs::FileSystem::new(&mut disk, fatfs::FsOptions::new()).unwrap();
+        disk.read_exact(&mut mbr).unwrap();
+        assert_eq!((mbr[450], &mbr[510..]), (0x0C, &[0x55, 0xAA][..]));
+
+        let size = len - 512 - START;
+        let fs =
+            fatfs::FileSystem::new(Part::new(&mut disk, size), fatfs::FsOptions::new()).unwrap();
         assert_eq!(fs.fat_type(), fatfs::FatType::Fat32);
         assert_eq!(fs.volume_label(), "WADAGPU");
         let read = |p: &str| {
