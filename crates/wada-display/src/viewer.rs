@@ -1,5 +1,4 @@
 mod graphics;
-use crate::resize::{Resize, fit};
 use anyhow::{Context, Result, ensure};
 use graphics::Graphics;
 use std::{
@@ -328,6 +327,8 @@ fn display(
     mode: Mode,
     measure: bool,
 ) -> Result<()> {
+    use crate::resize::{Resize, fit};
+
     let mut graphics = device(hwnd)?;
     let mut recovering = false;
     let mut v = Session::new(Side::Viewer);
@@ -337,7 +338,6 @@ fn display(
         (false, Some(client)) => fit(client, mode.hz),
         _ => mode,
     };
-    let mut resize = Resize::new(hello, Instant::now());
     v.send(&mut stream, &Message::Hello(hello))?;
     // SAFETY: Only compares window handles.
     let foreground = unsafe { GetForegroundWindow() } == hwnd;
@@ -346,6 +346,7 @@ fn display(
         inside: false,
     };
     ACTIVE.store(true, Ordering::Relaxed);
+    let mut resize = Resize::new(hello, Instant::now());
     let mut hidden = false;
     let mut start = Instant::now();
     let mut bytes = 0;
@@ -403,11 +404,13 @@ fn display(
         }
         let frame = match v.receive(&mut stream)? {
             Message::Close => return Ok(()),
-            Message::Ready(m) | Message::Configured(m) => {
-                input.inside = false;
-                println!("Guest output {}x{} at {} Hz", m.width, m.height, m.hz);
+            Message::Ready(_) | Message::Configured(_) => {
                 start = Instant::now();
                 bytes = 0;
+                input.inside = false;
+                if let Some(m) = v.mode() {
+                    println!("Guest output {}x{} at {} Hz", m.width, m.height, m.hz);
+                }
                 continue;
             }
             Message::Frame(f) => f,
