@@ -291,8 +291,7 @@ the display connection on malformed input or a truncated message.
   BGRX8 in SDR. Limit the count to 64. Fall back to a full frame when
   fragmentation exceeds the limit. An idle output sends no frames.
 - Cap control payloads at 256 bytes and frame payloads at
-  20 + 64 × 16 + 1920 × 1080 × 4 = **8,295,444 bytes**, plus exactly 8 bytes
-  on calibrated connections. Check all additions,
+  20 + 64 × 16 + 1920 × 1080 × 4 = **8,295,444 bytes**. Check all additions,
   products, bounds, exact byte counts and sequence increments before use.
   Bound queues and rates independently of message size. Coalesce motion
   and resize requests. On input queue exhaustion release the seat and
@@ -319,7 +318,9 @@ the display connection on malformed input or a truncated message.
 
 `measure` and the opt-in viewer environment variable `WADA_FRAME_AGE=1`
 need matching guest and viewer builds. Ordinary connections keep the
-original layout. Estimate the clock offset from the midpoint of the
+original layout. For a calibrated stream only, add exactly eight bytes
+to the frame payload limit above for the mandatory capture timestamp.
+Estimate the clock offset from the midpoint of the
 shortest of eight round trips. Half that round trip bounds initial offset
 error assuming stable clocks. Reconnect for fresh calibration after sleep
 or before a new trial. Drift can accumulate over long sessions.
