@@ -214,8 +214,23 @@ switch ($env:WADA_HV_ACTION) {
         try {
             if ($disk.Location -ne $new) { throw "Mounted disk $($disk.Number) is not $new; stopping." }
             Initialize-Disk -Number $disk.Number -PartitionStyle GPT
-            $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize
-            Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel WADAGPU -Confirm:$false | Out-Null
+            # No drive letter: with one, Explorer can grab the raw volume to offer
+            # formatting it, and Format-Volume then fails with Invalid Parameter.
+            $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter:$false
+            try {
+                Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel WADAGPU -Confirm:$false -ErrorAction Stop | Out-Null
+            } catch {
+                # diskpart formats through VDS, which has worked where the
+                # storage WMI provider refused.
+                "Format-Volume failed ($_); formatting with diskpart."
+                $script = "$path.diskpart.txt"
+                "select disk $($disk.Number)`nselect partition $($part.PartitionNumber)`nformat fs=fat32 quick label=WADAGPU" |
+                    Set-Content -LiteralPath $script -Encoding ascii
+                $out = diskpart /s $script
+                $code = $LASTEXITCODE
+                Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
+                if ($code) { throw "diskpart could not format the transfer disk:`n$($out -join "`n")" }
+            }
             # A folder, not a drive letter: no Explorer window, no letter taken.
             New-Item -ItemType Directory -Force -Path $mount | Out-Null
             Add-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber -AccessPath $mount
