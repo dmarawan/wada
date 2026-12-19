@@ -139,28 +139,50 @@ pub const SESSION_ENTRY_CONTENTS: &str = "# Written by wada prepare: Hyprland's 
 // The probe asks the Wada window itself: wada-hyprland has no screen of its
 // own, so without the window the desktop would be invisible. --version proves
 // it still loads: built against other Hyprland libraries than the ones
-// installed, it exits at once and takes the session with it (seen). Hyprland on
-// hyperv_drm crashes with d3d12 (seen), which an older
-// profile.d script exported for the whole session, so that branch drops it.
-pub const SESSION_SCRIPT_CONTENTS: &str = "# Written by wada prepare: under Hyper-V with a GPU share and the Wada display\n\
-    # window waiting, the session runs wada-hyprland, Hyprland built to draw\n\
-    # headless on the host's GPU. Anywhere else it runs Hyprland as before.\n\
-    # Removed by wada prepare --undo.\n\
-    wsl=/usr/lib/wsl/lib\n\
-    if [ \"$(systemd-detect-virt --vm 2>/dev/null)\" = microsoft ] && [ -e /dev/dxg ] &&\n    \
-    [ -e \"$wsl/libd3d12.so\" ] && /usr/bin/wada-hyprland --version >/dev/null 2>&1 &&\n    \
-    wada-display probe 2>/dev/null; then\n    \
-    export GALLIUM_DRIVER=d3d12 LD_LIBRARY_PATH=\"$wsl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n    \
-    # Apps that uwsm starts take the user manager's environment.\n    \
-    systemctl --user set-environment GALLIUM_DRIVER=d3d12 \"LD_LIBRARY_PATH=$LD_LIBRARY_PATH\"\n    \
-    exec /usr/bin/wada-hyprland \"$@\"\n\
-    fi\n\
-    if [ \"$GALLIUM_DRIVER\" = d3d12 ]; then\n    \
-    unset GALLIUM_DRIVER\n    \
-    LD_LIBRARY_PATH=$(printf %s \"$LD_LIBRARY_PATH\" | sed \"s#$wsl:\\{0,1\\}##\")\n    \
-    if [ -n \"$LD_LIBRARY_PATH\" ]; then export LD_LIBRARY_PATH; else unset LD_LIBRARY_PATH; fi\n\
-    fi\n\
-    exec /usr/bin/start-hyprland \"$@\"\n";
+// installed, it exits at once and takes the session with it (seen). Each
+// check says why it failed, since the session's only trace is the journal.
+// Hyprland on hyperv_drm crashes with d3d12 (seen), which an older profile.d
+// script exported for the whole session, so the last branch drops it.
+pub const SESSION_SCRIPT_CONTENTS: &str = r#"# Written by wada prepare: under Hyper-V with a GPU share and the Wada display
+# window waiting, the session runs wada-hyprland, Hyprland built to draw
+# headless on the host's GPU. Anywhere else it runs Hyprland as before.
+# Removed by wada prepare --undo.
+wsl=/usr/lib/wsl/lib
+gpu_session() {
+    [ "$(systemd-detect-virt --vm 2>/dev/null)" = microsoft ] &&
+        [ -e /dev/disk/by-label/WADAGPU ] || return 1
+    # Autologin can come before udev has loaded dxgkrnl and mounted the disk.
+    i=0
+    while { [ ! -e /dev/dxg ] || [ ! -e "$wsl/libd3d12.so" ]; } && [ "$i" -lt 20 ]; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+    if [ ! -e /dev/dxg ]; then
+        echo "wada: no /dev/dxg (is dxgkrnl-dkms installed?); starting Hyprland" >&2
+    elif [ ! -e "$wsl/libd3d12.so" ]; then
+        echo "wada: the GPU disk is not mounted at /usr/lib/wsl; starting Hyprland" >&2
+    elif ! /usr/bin/wada-hyprland --version >/dev/null 2>&1; then
+        echo "wada: wada-hyprland does not start (built for other Hyprland libraries?); starting Hyprland" >&2
+    elif ! wada-display probe; then
+        echo "wada: no Wada display window answered; starting Hyprland" >&2
+    else
+        return 0
+    fi
+    return 1
+}
+if gpu_session; then
+    export GALLIUM_DRIVER=d3d12 LD_LIBRARY_PATH="$wsl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    # Apps that uwsm starts take the user manager's environment.
+    systemctl --user set-environment GALLIUM_DRIVER=d3d12 "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+    exec /usr/bin/wada-hyprland "$@"
+fi
+if [ "$GALLIUM_DRIVER" = d3d12 ]; then
+    unset GALLIUM_DRIVER
+    LD_LIBRARY_PATH=$(printf %s "$LD_LIBRARY_PATH" | sed "s#$wsl:\{0,1\}##")
+    if [ -n "$LD_LIBRARY_PATH" ]; then export LD_LIBRARY_PATH; else unset LD_LIBRARY_PATH; fi
+fi
+exec /usr/bin/start-hyprland "$@"
+"#;
 
 pub fn is_wadas(path: &str) -> bool {
     [
