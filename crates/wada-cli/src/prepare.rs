@@ -28,6 +28,10 @@ pub struct Options {
     /// Restore the recorded state from this machine's preparation log.
     #[arg(long)]
     undo: bool,
+    /// Linux package migration only: undo just the old display files, even in a VM.
+    #[cfg(target_os = "linux")]
+    #[arg(long, requires = "undo")]
+    legacy_display: bool,
     /// Explicitly confirm --apply or --undo without an interactive prompt.
     #[arg(long, requires = "change")]
     yes: bool,
@@ -56,6 +60,7 @@ pub fn run(opts: Options) -> anyhow::Result<()> {
     linux::run(linux::Request {
         apply: opts.apply,
         undo: opts.undo,
+        legacy_display: opts.legacy_display,
         yes: opts.yes,
         guards: opts.guard,
     })

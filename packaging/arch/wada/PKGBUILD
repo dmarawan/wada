@@ -1,6 +1,6 @@
 pkgname=wada
 pkgver=0.1.4
-pkgrel=1
+pkgrel=2
 pkgdesc='Boot the other OS of a dual boot as a virtual machine'
 arch=('x86_64')
 url='https://github.com/dmarawan/wada'
@@ -48,6 +48,10 @@ check() {
 }
 
 package() {
+    # uwsm resolves hyprland.desktop in /usr/local/share first. Keep
+    # Hyprland's own entry in /usr/share intact for package removal.
+    install -Dm644 "$startdir/hyprland.desktop" "$pkgdir/usr/local/share/wayland-sessions/hyprland.desktop"
+    install -Dm755 "$startdir/hyprland-session" "$pkgdir/usr/lib/wada/hyprland-session"
     install -Dm755 "$srcdir/target/release/wada" "$pkgdir/usr/bin/wada"
     install -Dm755 "$srcdir/target/release/wada-display" "$pkgdir/usr/bin/wada-display"
     install -Dm644 "$_root/packaging/systemd/wada-display.service" "$pkgdir/usr/lib/systemd/user/wada-display.service"
