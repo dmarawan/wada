@@ -8,21 +8,20 @@ jobs:
       - shell: pwsh
         run: |
           foreach ($mb in 1024, 3840) {
-            foreach ($way in 'Format-Volume', 'format.com') {
+            foreach ($way in 'Format-Volume', 'diskpart') {
               $vhd = "$env:RUNNER_TEMP\t-$mb-$way.vhdx"
               "create vdisk file=`"$vhd`" maximum=$mb type=expandable`nselect vdisk file=`"$vhd`"`nattach vdisk" | Set-Content "$env:RUNNER_TEMP\dp.txt"
               diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Null
               $disk = Get-Disk | Where-Object Location -eq $vhd
               Initialize-Disk -Number $disk.Number -PartitionStyle GPT
-              $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize
+              $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter:$false
               try {
                 if ($way -eq 'Format-Volume') {
                   Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel WADAGPU -Confirm:$false -ErrorAction Stop | Out-Null
                 } else {
-                  $path = ($part | Get-Volume).Path
-                  "path $path"
-                  format.com $path /FS:FAT32 /Q /V:WADAGPU /Y
-                  if ($LASTEXITCODE) { throw "format.com exit $LASTEXITCODE" }
+                  "select disk $($disk.Number)`nselect partition $($part.PartitionNumber)`nformat fs=fat32 quick label=WADAGPU" | Set-Content "$env:RUNNER_TEMP\fmt.txt"
+                  $out = diskpart /s "$env:RUNNER_TEMP\fmt.txt"
+                  if ($LASTEXITCODE) { throw "diskpart exit $LASTEXITCODE`n$out" }
                 }
                 $v = $part | Get-Volume
                 "$mb MB $way OK: $($v.FileSystem) $($v.FileSystemLabel) $($v.Size)"
