@@ -120,8 +120,17 @@ virtio devices.
     holds no symlinks, so the library path stands in for WSL's
     `ld.so.conf` entry, and `ldconfig` is never run in the VM, where it
     would rewrite the native boot's cache. Everything started from the
-    login session gets it, Hyprland included; how well Hyprland draws that
-    way is still to be measured.
+    login session gets it. Hyprland itself must not: on `hyperv_drm` it
+    crashed with d3d12, so the session script below
+    drops the setting before it starts Hyprland.
+  - When Hyprland is installed, `/usr/local/share/wayland-sessions/hyprland.desktop`
+    shadows Hyprland's own entry (`/usr/local/share` comes first in
+    `XDG_DATA_DIRS`) and runs `/usr/local/lib/wada/hyprland-session`.
+    Under Hyper-V with `/dev/dxg`, the libraries, the `wada-hyprland`
+    package and the Wada display window waiting (`wada-display probe`),
+    the script starts `wada-hyprland` on d3d12 as the whole session, and
+    puts the d3d12 setting in the user manager for the apps uwsm starts.
+    Anywhere else it runs `start-hyprland` as the original entry does.
   - dxgkrnl itself is out of tree and not Wada's to build: a kernel without
     it is a note naming the dxgkrnl-dkms package.
 - Then `systemctl daemon-reload` (fstab and the drop-ins), then the

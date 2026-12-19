@@ -58,7 +58,7 @@ Ordered so each step can be checked before the next. Steps 1 and 5 need
 the owner's PC. The rest builds and tests in CI, with llvmpipe standing in
 for the GPU on the same surfaceless EGL path.
 
-1. **GPU partition in the guest.** Enroll with the GPU, then follow
+1. **GPU partition in the guest.** Done: D3D12, 1080p readback 2.6 ms. Enroll with the GPU, then follow
    [Bring up the guest in layers](hyperv-gpu-p.md#bring-up-the-guest-in-layers).
    Done when `wada-display gpu-probe` prints a D3D12 renderer and its
    1080p readback time. It refuses software renderers.
@@ -83,14 +83,51 @@ for the GPU on the same surfaceless EGL path.
    `/usr/bin/wada-hyprland` and keeps the patched Aquamarine in
    `/usr/lib/wada-hyprland`, so the system Hyprland is untouched. The
    `wada-hyprland` workflow builds it in an Arch container and runs
-   `compositor_round_trip` against it on llvmpipe. Still to do: start it
-   in the guest instead of the session's own Hyprland, and rebuild it
-   whenever Arch rebuilds `hyprland`.
+   `compositor_round_trip` against it on llvmpipe. In the guest,
+   `wada prepare` routes Hyprland's session entry through a script that
+   starts `wada-hyprland` as the session when the GPU share is there and
+   the Wada window is waiting (see linux-prepare.md). Still to do: rebuild
+   it whenever Arch rebuilds `hyprland`.
    Known upstream bug: Hyprland 0.57.2 can crash at exit when a capture
    session is still open, because the IPC socket is freed first.
 5. **Owner trial.** The measurements in the review gates below.
 
 Input keeps the virtual keyboard and pointer from `wada-display session`.
+
+### Owner trial findings and the next patch
+
+The first trial on a real GPU share drew the Omarchy session in the Wada
+window through `wada-hyprland`. What it showed, as work for the next patch:
+
+1. **Packages that match the guest's Hyprland.** The release build linked
+   Arch's newer `libhyprgraphics.so.7`; Omarchy's own repositories were
+   still on `.so.6`, so `wada-hyprland` did not start. A build against
+   Omarchy's repositories (`pkgs.omarchy.org` and its pinned Arch mirror)
+   loaded. Build both flavours in release, or ship the Hypr libraries next
+   to the patched Aquamarine, and rebuild when either side moves.
+2. **Session files without a native boot.** `wada prepare` refuses inside
+   the VM, so a guest that is only ever updated from the VM never gets the
+   session entry. Shipping the entry and its script in the `wada` package
+   (owned and removed by pacman) would end that, and would let the
+   profile.d script that exports d3d12 for the whole session go.
+3. **Refresh and lag.** The stream is capped at 60 Hz and 1920×1080 by the
+   first-prototype decision, and it felt behind. Measure frame age end to
+   end first, then follow the host monitor's rate and size.
+4. **Resize and maximize.** Maximizing must send Resize and have the guest
+   output follow (`hyprctl output` mode change), not stretch or close.
+5. **Windows-key shortcuts.** Super and other combinations go to Windows.
+   While the Wada window has focus, capture them as Remote Desktop does,
+   with a visible escape shortcut. This needs a narrow exception to "never
+   use global input hooks" above: a low-level keyboard hook installed only
+   while the window has focus and removed on focus loss.
+6. **No VM console for the disk password.** The LUKS prompt still needs
+   VMConnect. Ask for it in the Wada window and answer the initramfs
+   password agent over the Hyper-V socket, so the Wada window is the only
+   window the person sees.
+7. **Launch through start-hyprland.** Hyprland warns when started without
+   its launcher; start `wada-hyprland` through it.
+8. **One session at a time.** A second `wada start` while one runs failed
+   on the socket instead of saying a session is running.
 
 ## What carries over from hyprland-wsl
 

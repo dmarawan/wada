@@ -208,6 +208,21 @@ fn session(args: &[String]) -> Result<()> {
     }
 }
 
+/// Succeeds if the Wada window on Windows is waiting for this Linux. The
+/// session wrapper asks this before it starts the headless GPU desktop,
+/// which only that window shows.
+fn probe() -> Result<()> {
+    let mut stream = connect().context("no Wada display window is waiting")?;
+    let mut guest = Session::new(Side::Guest);
+    match guest.receive(&mut stream)? {
+        Message::Hello(_) => {}
+        other => bail!("the Wada window sent {other:?} instead of Hello"),
+    }
+    // Close, so the window simply waits for the session that follows.
+    guest.send(&mut stream, &Message::Close)?;
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("send") => grid::serve(
@@ -228,6 +243,9 @@ pub fn run() -> Result<()> {
         }
         Some("gpu-probe") => crate::gpu::run_cli(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("session") => session(&std::env::args().skip(2).collect::<Vec<_>>()),
-        _ => bail!("usage: wada-display session [options] | gpu-probe | send [pauses] | bench"),
+        Some("probe") => probe(),
+        _ => bail!(
+            "usage: wada-display session [options] | probe | gpu-probe | send [pauses] | bench"
+        ),
     }
 }

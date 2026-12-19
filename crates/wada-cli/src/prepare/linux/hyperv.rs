@@ -17,6 +17,10 @@ pub const DRACUT_DROPIN: &str = "/etc/dracut.conf.d/90-wada-hyperv.conf";
 pub const PROFILE: &str = "/etc/profile.d/wada-hyperv.sh";
 pub const MOUNT: &str = "/etc/systemd/system/usr-lib-wsl.mount";
 pub const UDEV_RULE: &str = "/etc/udev/rules.d/90-wada-gpu.rules";
+/// Hyprland's own session entry, which uwsm finds after this one.
+const HYPRLAND_ENTRY: &str = "/usr/share/wayland-sessions/hyprland.desktop";
+pub const SESSION_ENTRY: &str = "/usr/local/share/wayland-sessions/hyprland.desktop";
+pub const SESSION_SCRIPT: &str = "/usr/local/lib/wada/hyprland-session";
 
 /// Hyper-V's drivers the initramfs needs. hv_vmbus and hv_storvsc find
 /// mode A's disk; hv_sock carries mode B's; the rest drive the keyboard and
@@ -120,8 +124,77 @@ pub const UDEV_CONTENTS: &str = "# Written by wada prepare: mount the WADAGPU di
     # Removed by wada prepare --undo.\n\
     SUBSYSTEM==\"block\", ENV{ID_FS_LABEL}==\"WADAGPU\", ENV{ID_FS_TYPE}==\"vfat\", ENV{SYSTEMD_WANTS}+=\"usr-lib-wsl.mount\"\n";
 
+// /usr/local/share comes before /usr/share in XDG_DATA_DIRS, so this entry
+// shadows Hyprland's own, and uwsm starts the script for hyprland.desktop.
+pub const SESSION_ENTRY_CONTENTS: &str = "# Written by wada prepare: Hyprland's session through Wada's script, which\n\
+    # starts wada-hyprland in the Wada display window under Hyper-V and Hyprland\n\
+    # everywhere else. Removed by wada prepare --undo.\n\
+    [Desktop Entry]\n\
+    Name=Hyprland\n\
+    Comment=An intelligent dynamic tiling Wayland compositor\n\
+    Exec=/bin/sh /usr/local/lib/wada/hyprland-session\n\
+    Type=Application\n\
+    DesktopNames=Hyprland\n";
+
+// The probe asks the Wada window itself: wada-hyprland has no screen of its
+// own, so without the window the desktop would be invisible. --version proves
+// it still loads: built against other Hyprland libraries than the ones
+// installed, it exits at once and takes the session with it (seen). Each
+// check says why it failed, since the session's only trace is the journal.
+// Hyprland on hyperv_drm crashes with d3d12 (seen), which an older profile.d
+// script exported for the whole session, so the last branch drops it.
+pub const SESSION_SCRIPT_CONTENTS: &str = r#"# Written by wada prepare: under Hyper-V with a GPU share and the Wada display
+# window waiting, the session runs wada-hyprland, Hyprland built to draw
+# headless on the host's GPU. Anywhere else it runs Hyprland as before.
+# Removed by wada prepare --undo.
+wsl=/usr/lib/wsl/lib
+gpu_session() {
+    [ "$(systemd-detect-virt --vm 2>/dev/null)" = microsoft ] &&
+        [ -e /dev/disk/by-label/WADAGPU ] || return 1
+    # Autologin can come before udev has loaded dxgkrnl and mounted the disk.
+    i=0
+    while { [ ! -e /dev/dxg ] || [ ! -e "$wsl/libd3d12.so" ]; } && [ "$i" -lt 20 ]; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+    if [ ! -e /dev/dxg ]; then
+        echo "wada: no /dev/dxg (is dxgkrnl-dkms installed?); starting Hyprland" >&2
+    elif [ ! -e "$wsl/libd3d12.so" ]; then
+        echo "wada: the GPU disk is not mounted at /usr/lib/wsl; starting Hyprland" >&2
+    elif ! /usr/bin/wada-hyprland --version >/dev/null 2>&1; then
+        echo "wada: wada-hyprland does not start (built for other Hyprland libraries?); starting Hyprland" >&2
+    elif ! wada-display probe; then
+        echo "wada: no Wada display window answered; starting Hyprland" >&2
+    else
+        return 0
+    fi
+    return 1
+}
+if gpu_session; then
+    export GALLIUM_DRIVER=d3d12 LD_LIBRARY_PATH="$wsl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    # Apps that uwsm starts take the user manager's environment.
+    systemctl --user set-environment GALLIUM_DRIVER=d3d12 "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+    exec /usr/bin/wada-hyprland "$@"
+fi
+if [ "$GALLIUM_DRIVER" = d3d12 ]; then
+    unset GALLIUM_DRIVER
+    LD_LIBRARY_PATH=$(printf %s "$LD_LIBRARY_PATH" | sed "s#$wsl:\{0,1\}##")
+    if [ -n "$LD_LIBRARY_PATH" ]; then export LD_LIBRARY_PATH; else unset LD_LIBRARY_PATH; fi
+fi
+exec /usr/bin/start-hyprland "$@"
+"#;
+
 pub fn is_wadas(path: &str) -> bool {
-    [MKINITCPIO_DROPIN, DRACUT_DROPIN, PROFILE, MOUNT, UDEV_RULE].contains(&path)
+    [
+        MKINITCPIO_DROPIN,
+        DRACUT_DROPIN,
+        PROFILE,
+        MOUNT,
+        UDEV_RULE,
+        SESSION_ENTRY,
+        SESSION_SCRIPT,
+    ]
+    .contains(&path)
 }
 
 #[derive(Debug, Default)]
@@ -271,6 +344,22 @@ pub fn plan(root: &Path) -> Result<HypervPlan> {
     add(root, &mut plan, PROFILE, PROFILE_CONTENTS, || {
         "OpenGL apps already use d3d12 under Hyper-V".to_owned()
     })?;
+    if at(root, HYPRLAND_ENTRY)?.exists() {
+        add(
+            root,
+            &mut plan,
+            SESSION_SCRIPT,
+            SESSION_SCRIPT_CONTENTS,
+            || "Wada's Hyprland session script is in place".to_owned(),
+        )?;
+        add(
+            root,
+            &mut plan,
+            SESSION_ENTRY,
+            SESSION_ENTRY_CONTENTS,
+            || "Hyprland's session already goes through Wada's script".to_owned(),
+        )?;
+    }
     Ok(plan)
 }
 
@@ -364,6 +453,12 @@ mod tests {
         fake.kernel("/usr/lib/modules", "6.12.1-arch1-1", &[], &loadable);
         fake.dir("/etc/udev");
         fake.dir("/etc/profile.d");
+        fake.write(
+            HYPRLAND_ENTRY,
+            "[Desktop Entry]\nExec=/usr/bin/start-hyprland\n",
+        );
+        fake.dir("/usr/local/lib");
+        fake.dir("/usr/local/share");
         fake
     }
 
@@ -394,13 +489,41 @@ mod tests {
         assert!(p.notes[0].contains("leaves Hyper-V out"));
     }
 
+    // Outside Hyper-V the script starts Hyprland, without the d3d12 setting
+    // an older profile.d script exported.
+    #[test]
+    fn the_session_script_keeps_d3d12_away_from_hyprland() {
+        let script = SESSION_SCRIPT_CONTENTS.replace("exec /usr/bin/start-hyprland", "exec env");
+        let run = |ld: &str| {
+            let out = Command::new("sh")
+                .args(["-c", &script])
+                .env("GALLIUM_DRIVER", "d3d12")
+                .env("LD_LIBRARY_PATH", ld)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let env = run("/usr/lib/wsl/lib:/opt/lib");
+        assert!(!env.contains("GALLIUM_DRIVER="), "{env}");
+        assert!(env.contains("\nLD_LIBRARY_PATH=/opt/lib\n"), "{env}");
+        assert!(!run("/usr/lib/wsl/lib").contains("LD_LIBRARY_PATH="));
+    }
+
     #[test]
     fn omarchy_gets_the_drivers_the_gpu_files_and_a_note_for_the_package() {
         let fake = omarchy();
         let p = plan(fake.root()).unwrap();
         assert_eq!(
             paths(&p),
-            [MKINITCPIO_DROPIN, MOUNT, UDEV_RULE, PROFILE],
+            [
+                MKINITCPIO_DROPIN,
+                MOUNT,
+                UDEV_RULE,
+                PROFILE,
+                SESSION_SCRIPT,
+                SESSION_ENTRY
+            ],
             "{p:?}"
         );
         assert_eq!(p.generator, Some(Generator::Mkinitcpio));
@@ -431,7 +554,7 @@ mod tests {
         }
         let p = plan(fake.root()).unwrap();
         assert!(p.changes.is_empty() && p.generator.is_none() && !p.daemon_reload);
-        assert_eq!(p.notes.len(), 4, "{:?}", p.notes);
+        assert_eq!(p.notes.len(), 6, "{:?}", p.notes);
         fake.write(PROFILE, "export GALLIUM_DRIVER=d3d12\n");
         assert!(plan(fake.root()).is_err());
     }
