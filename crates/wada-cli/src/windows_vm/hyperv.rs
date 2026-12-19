@@ -504,6 +504,17 @@ fn to_vhdx(raw: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn run(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
+    // Mode B's disk server can still own its port. Explain the existing
+    // session before checking volumes, replacing boot files or binding.
+    // The PowerShell start path still verifies state at configuration time.
+    let current = state(id)?;
+    match current.as_str() {
+        "Missing" | "Off" => (),
+        "Running" => bail!(
+            "A Wada session is already running for {id}. Use the existing window or shut down Linux from inside it before starting again."
+        ),
+        _ => bail!("The Wada VM for {id} is {current}. Wada can start it only when it is off."),
+    }
     if o.full_screen {
         println!(
             "--full-screen is for VMware; Hyper-V's window goes full screen with \
@@ -728,7 +739,14 @@ fn run_shared(id: &str, e: &Enrollment, o: &StartOptions) -> Result<Outcome> {
         println!("(test) not serving the disk: no Hyper-V sockets here");
     } else {
         let listener = hvsock::Listener::bind(vm, shared::service_id(port))
-            .context("listening for the VM on a Hyper-V socket")?;
+            .map_err(|err| {
+                // Another launch may have bound the service since the state check.
+                if err.kind() == io::ErrorKind::AddrInUse {
+                    anyhow::anyhow!("The Hyper-V socket for {id} is in use. Another Wada session may already be running.")
+                } else {
+                    anyhow::Error::new(err).context("listening for the VM on a Hyper-V socket")
+                }
+            })?;
         // A reboot inside Linux connects again: serve one connection after
         // another until the process ends.
         thread::spawn(move || {

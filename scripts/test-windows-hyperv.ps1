@@ -50,6 +50,7 @@ echo %1>>"%~dp0hyperv.log"
 if "%1"=="start" goto start
 if "%1"=="configure" goto configure
 if "%1"=="wait" goto wait
+if "%1"=="state" if exist "%~dp0running" goto running
 if "%1"=="state" goto off
 if "%1"=="detach" goto off
 exit /b 0
@@ -64,6 +65,10 @@ echo id=0d3a2b1c-0000-4000-8000-000000000001
 exit /b 0
 :wait
 if exist "%~dp0fail-wait" exit /b 1
+goto off
+:running
+echo.Running
+exit /b 0
 :off
 echo.Off
 exit /b 0
@@ -228,13 +233,23 @@ default_entry: 1
     if (-not ($out | Where-Object { "$_" -like "*command line: root=PARTUUID=0fc63daf rw quiet wada.nbd=$port" })) { $failures += "wada enroll --hyperv did not read the native entry" }
     if (-not ((Get-Content -LiteralPath $record[0].FullName -Raw | ConvertFrom-Json).shared)) { $failures += "the enrollment is not marked shared" }
 
+    # A second start must return before it even tries to configure the VM.
+    Clear-Logs
+    $running = New-Item -ItemType File -Path (Join-Path $work 'running')
+    $out = '' | & $wada start --quick 2>&1
+    if ($LASTEXITCODE -eq 0 -or -not ($out -match 'session is already running')) {
+        $failures += "mode B did not explain that a session is running"
+    }
+    if (((Get-Log 'hyperv.log') -join ' ') -ne 'state') { $failures += "second start proceeded past the VM state check" }
+    Remove-Item -LiteralPath $running.FullName
+
     Clear-Logs
     $out = 'y' | & $wada start 2>&1
     $out | Out-Host
     if ($LASTEXITCODE -ne 0) { $failures += "wada start failed in mode B" }
     "Hyper-V actions: $((Get-Log 'hyperv.log') -join ' ')"
     "VM disks: $(Get-Log 'configure.txt')"
-    if (((Get-Log 'hyperv.log') -join ' ') -ne 'check configure boot wait') { $failures += "mode B did not configure, boot and wait for the VM" }
+    if (((Get-Log 'hyperv.log') -join ' ') -ne 'state check configure boot wait') { $failures += "mode B did not configure, boot and wait for the VM" }
     if ("$(Get-Log 'configure.txt')" -notlike "|$('{0:x8}' -f $port)-facb-11e6-bd58-64006a7986d3|*boot.vhdx") { $failures += "mode B passed a physical disk or the wrong socket service" }
     if (Test-Offline $sn) { $failures += "mode B took the shared disk offline" }
     $boot = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $state "hyperv\$id\boot.vhdx")))
