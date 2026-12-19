@@ -58,7 +58,7 @@ Ordered so each step can be checked before the next. Steps 1 and 5 need
 the owner's PC. The rest builds and tests in CI, with llvmpipe standing in
 for the GPU on the same surfaceless EGL path.
 
-1. **GPU partition in the guest.** Enroll with the GPU, then follow
+1. **GPU partition in the guest.** Done: D3D12 on a GTX 1650 share, 1080p readback 2.6 ms. Enroll with the GPU, then follow
    [Bring up the guest in layers](hyperv-gpu-p.md#bring-up-the-guest-in-layers).
    Done when `wada-display gpu-probe` prints a D3D12 renderer and its
    1080p readback time. It refuses software renderers.
@@ -83,9 +83,11 @@ for the GPU on the same surfaceless EGL path.
    `/usr/bin/wada-hyprland` and keeps the patched Aquamarine in
    `/usr/lib/wada-hyprland`, so the system Hyprland is untouched. The
    `wada-hyprland` workflow builds it in an Arch container and runs
-   `compositor_round_trip` against it on llvmpipe. Still to do: start it
-   in the guest instead of the session's own Hyprland, and rebuild it
-   whenever Arch rebuilds `hyprland`.
+   `compositor_round_trip` against it on llvmpipe. In the guest,
+   `wada prepare` routes Hyprland's session entry through a script that
+   starts `wada-hyprland` as the session when the GPU share is there and
+   the Wada window is waiting (see linux-prepare.md). Still to do: rebuild
+   it whenever Arch rebuilds `hyprland`.
    Known upstream bug: Hyprland 0.57.2 can crash at exit when a capture
    session is still open, because the IPC socket is freed first.
 5. **Owner trial.** The measurements in the review gates below.
