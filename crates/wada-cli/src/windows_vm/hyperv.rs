@@ -67,6 +67,11 @@ fn command(action: Action, env: &[(&str, String)]) -> Result<Command> {
     c.arg(script_path()?);
     c.env("WADA_HV_ACTION", action.as_str());
     c.envs(env.iter().map(|(k, v)| (k, v)));
+    // The transfer step calls back into wada.exe to build the FAT32 image.
+    c.env(
+        "WADA_EXE",
+        std::env::current_exe().context("finding wada.exe")?,
+    );
     Ok(c)
 }
 

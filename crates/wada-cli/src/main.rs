@@ -1,6 +1,7 @@
 //! The `wada` command.
 
 mod prepare;
+mod transfer_image;
 mod vm;
 #[cfg(windows)]
 mod windows_vm;
@@ -71,6 +72,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Used by Wada's Hyper-V script: write the GPU transfer disk as a fixed VHD.
+    #[command(hide = true)]
+    TransferImage {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        label: String,
+        /// DEST=DIR: the directory's contents under DEST.
+        #[arg(long)]
+        tree: Vec<String>,
+        /// DEST=FILE.
+        #[arg(long)]
+        file: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -100,6 +115,20 @@ fn run() -> Result<ExitCode> {
         } => vm::view(session, full_screen).map(|()| ExitCode::SUCCESS),
         Command::Status { session } => vm::status(session).map(|()| ExitCode::SUCCESS),
         Command::Stop { session } => vm::stop(session).map(|()| ExitCode::SUCCESS),
+        Command::TransferImage {
+            out,
+            label,
+            tree,
+            file,
+        } => {
+            let items = tree
+                .iter()
+                .map(|a| transfer_image::Item::parse(a, true))
+                .chain(file.iter().map(|a| transfer_image::Item::parse(a, false)))
+                .collect::<Result<Vec<_>>>()?;
+            transfer_image::write(&out, &label, &items)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Doctor { images, json } => {
             let scan = if images.is_empty() {
                 match host::scan_host() {
