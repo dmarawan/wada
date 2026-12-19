@@ -52,6 +52,7 @@ struct Capture {
     y_invert: bool,
     damage: Option<Rect>,
     ready: bool,
+    captured_ns: u64,
     failed: bool,
 }
 
@@ -193,7 +194,12 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                 };
                 c.damage = Some(c.damage.map_or(r, |d| union(d, r)));
             }
-            zwlr_screencopy_frame_v1::Event::Ready { .. } => c.ready = true,
+            zwlr_screencopy_frame_v1::Event::Ready { .. } => {
+                // A damage request can wait for hours on a static desktop.
+                // Start age when pixels become available, before packing.
+                c.captured_ns = crate::timing::now();
+                c.ready = true;
+            }
             zwlr_screencopy_frame_v1::Event::Failed => c.failed = true,
             _ => (),
         }
@@ -586,6 +592,7 @@ impl Desktop {
         };
         let (_, _, height, stride) = c.format.unwrap();
         let invert = c.y_invert;
+        let captured_ns = c.captured_ns;
         self.cancel();
         let src = self.buffer.as_ref().unwrap().bytes();
         let mut pixels = Vec::with_capacity((area.width * area.height * 4) as usize);
@@ -599,6 +606,7 @@ impl Desktop {
             p[3] = 255;
         }
         Ok(Some(Frame {
+            captured_ns,
             sequence,
             base: if area == mode.screen() { 0 } else { base },
             rects: vec![area],
@@ -700,7 +708,7 @@ impl Desktop {
         stream: &mut (impl Read + Write + AsFd),
         session: &mut Session,
     ) -> Result<()> {
-        let Message::Hello(mode) = session.receive(stream)? else {
+        let Message::Hello(mode) = crate::timing::hello(session, stream)? else {
             return Ok(());
         };
         self.configure(mode)?;

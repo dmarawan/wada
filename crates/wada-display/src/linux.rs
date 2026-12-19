@@ -105,6 +105,7 @@ fn bench(mode: Mode) -> Result<()> {
     let (mut rx, tx) = UnixStream::pair()?;
     let worker = thread::spawn(move || grid::serve(tx, clock(false), |_| ()));
     let mut v = Session::new(Side::Viewer);
+    let mut age = crate::timing::Age::calibrate(&mut v, &mut rx)?;
     v.send(&mut rx, &Message::Hello(mode))?;
     let mut image = vec![0; (mode.width * mode.height * 4) as usize];
     loop {
@@ -121,6 +122,7 @@ fn bench(mode: Mode) -> Result<()> {
                     }
                 }
                 std::hint::black_box(&image);
+                age.record(mode, frame.captured_ns);
                 if frame.sequence > 2 * crate::PHASE {
                     v.send(&mut rx, &Message::Close)?;
                     break;
@@ -214,7 +216,7 @@ fn session(args: &[String]) -> Result<()> {
 fn probe() -> Result<()> {
     let mut stream = connect().context("no Wada display window is waiting")?;
     let mut guest = Session::new(Side::Guest);
-    match guest.receive(&mut stream)? {
+    match crate::timing::hello(&mut guest, &mut stream)? {
         Message::Hello(_) => {}
         other => bail!("the Wada window sent {other:?} instead of Hello"),
     }

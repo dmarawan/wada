@@ -26,6 +26,7 @@ fn pair() -> (Session, Session) {
 
 fn full(n: u64) -> Message {
     Message::Frame(Frame {
+        captured_ns: 0,
         sequence: n,
         base: 0,
         rects: vec![M.screen()],
@@ -35,6 +36,7 @@ fn full(n: u64) -> Message {
 
 fn delta() -> Message {
     Message::Frame(Frame {
+        captured_ns: 0,
         sequence: 2,
         base: 1,
         rects: vec![
@@ -75,7 +77,7 @@ fn header_layout_truncation_and_unknown_types() {
         (2, 0),
         (2, 9),
         (2, 13),
-        (2, 15),
+        (2, 17),
         (4, 11),
         (4, 13),
         (6, 1),
@@ -188,6 +190,7 @@ fn receipts_refresh_resize_and_generations() {
         g.send(
             &mut vec![],
             &Message::Frame(Frame {
+                captured_ns: 0,
                 sequence: 3,
                 base: 2,
                 rects: vec![M.screen()],
@@ -222,6 +225,7 @@ fn receipts_refresh_resize_and_generations() {
         g.send(
             &mut vec![],
             &Message::Frame(Frame {
+                captured_ns: 0,
                 sequence: 1,
                 base: 0,
                 rects,
@@ -234,6 +238,7 @@ fn receipts_refresh_resize_and_generations() {
         &mut g,
         &mut v,
         Message::Frame(Frame {
+            captured_ns: 0,
             sequence: 1,
             base: 0,
             rects: vec![mode.screen()],
@@ -281,6 +286,8 @@ fn rejects_wrong_control_lengths_before_body_and_fragmented_reads_work() {
         (12, 3),
         (13, 5),
         (14, 0),
+        (15, 0),
+        (16, 8),
     ] {
         for length in [expected + 1, 257, u32::MAX] {
             let mut h = [0u8; 16];
@@ -288,7 +295,7 @@ fn rejects_wrong_control_lengths_before_body_and_fragmented_reads_work() {
             h[2] = kind;
             h[4..8].copy_from_slice(&length.to_le_bytes());
             assert!(matches!(
-                wire::header(&mut &h[..]),
+                wire::header(&mut &h[..], false),
                 Err(Invalid("payload length"))
             ));
         }
@@ -317,6 +324,7 @@ fn accepts_exactly_sixty_four_adjacent_rectangles_and_rejects_a_sixty_fifth() {
     exchange(&mut v, &mut g, Message::Ack(1));
     let strips = |n: u32| {
         Message::Frame(Frame {
+            captured_ns: 0,
             sequence: 2,
             base: 1,
             rects: (0..n)
@@ -501,6 +509,7 @@ fn resize_hide_and_close_release_everything() {
         &mut g,
         &mut v,
         Message::Frame(Frame {
+            captured_ns: 0,
             sequence: 1,
             base: 0,
             rects: vec![mode.screen()],
@@ -515,6 +524,7 @@ fn resize_hide_and_close_release_everything() {
         &mut g,
         &mut v,
         Message::Frame(Frame {
+            captured_ns: 0,
             sequence: 2,
             base: 1,
             rects: vec![Rect {
@@ -579,4 +589,27 @@ fn input_wire_format_and_bad_flags() {
         g2.send(&mut vec![], &Message::Pointer { x: 0, y: 0 })
             .is_err()
     );
+}
+
+#[test]
+fn calibration_is_bounded_and_optional() {
+    let mut v = Session::new(Side::Viewer);
+    let mut g = Session::new(Side::Guest);
+    assert!(!g.allows(&Message::ClockReply(0)));
+    for n in 0..8 {
+        exchange(&mut v, &mut g, Message::Clock);
+        assert!(!v.allows(&Message::Clock));
+        assert!(!v.allows(&Message::Hello(M)));
+        exchange(&mut g, &mut v, Message::ClockReply(n));
+    }
+    assert!(!v.allows(&Message::Clock));
+    exchange(&mut v, &mut g, Message::Hello(M));
+    exchange(&mut g, &mut v, Message::Ready(M));
+    assert!(!g.allows(&Message::ClockReply(1)));
+    let Message::Frame(mut f) = full(1) else {
+        unreachable!()
+    };
+    f.captured_ns = u64::MAX;
+    reject(&v, &encode(&mut pair().1, &full(1)));
+    exchange(&mut g, &mut v, Message::Frame(f));
 }

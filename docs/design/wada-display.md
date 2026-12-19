@@ -269,15 +269,16 @@ a fresh full frame before displaying anything.
 
 One full-duplex stream per session. Use explicit little-endian fields and
 exact reads and writes. A 16-byte header carries version (u16), type (u16),
-payload length in bytes (u32) and output generation (u64). Version 1 has
-no optional extensions. Reject unknown types, wrong directions, invalid
+payload length in bytes (u32) and output generation (u64). Version 1 starts with Hello unless the viewer
+requests timing before Hello. Reject unknown types, wrong directions, invalid
 state transitions and oversized lengths before allocating. Close only
 the display connection on malformed input or a truncated message.
 
 | Message | Direction | Rule |
 |---|---|---|
+| Clock / ClockReply | Windows → Linux / Linux → Windows | Optional types 15 and 16 at generation zero before Hello. One empty request at a time, up to eight. Each reply carries guest monotonic nanoseconds (u64). |
 | Hello / Ready | Windows → Linux / Linux → Windows | After the peer VM ID check, Hello uses generation 0. Ready confirms version, dimensions, refresh and limits at generation 1. |
-| Frame | Linux → Windows | Sequence and base sequence (u64 each), rectangle count (u32), rectangle list, then tightly packed pixel rows in list order. |
+| Frame | Linux → Windows | On calibrated connections only, prefix guest capture time (u64 nanoseconds). Then sequence and base sequence (u64 each), rectangle count (u32), rectangle list, then tightly packed pixel rows in list order. |
 | Ack | Windows → Linux | Return the outstanding sequence in its generation exactly once. No speculative credit. |
 | Resize / Configured | Windows → Linux / Linux → Windows | Request a size. Guest confirms the accepted size and increments generation after the previous frame drains. |
 | Visibility / Refresh | Windows → Linux | Suspend capture when hidden. Refresh invalidates the base and requests a full image. |
@@ -290,7 +291,8 @@ the display connection on malformed input or a truncated message.
   BGRX8 in SDR. Limit the count to 64. Fall back to a full frame when
   fragmentation exceeds the limit. An idle output sends no frames.
 - Cap control payloads at 256 bytes and frame payloads at
-  20 + 64 × 16 + 1920 × 1080 × 4 = **8,295,444 bytes**. Check all additions,
+  20 + 64 × 16 + 1920 × 1080 × 4 = **8,295,444 bytes**, plus exactly 8 bytes
+  on calibrated connections. Check all additions,
   products, bounds, exact byte counts and sequence increments before use.
   Bound queues and rates independently of message size. Coalesce motion
   and resize requests. On input queue exhaustion release the seat and
@@ -312,6 +314,22 @@ the display connection on malformed input or a truncated message.
   a partial message or outstanding frame ends the connection. Idle
   sessions have no frame deadline. Keep control reads independent of
   blocked pixel writes.
+
+### Measuring frame age
+
+`measure` and the opt-in viewer environment variable `WADA_FRAME_AGE=1`
+need matching guest and viewer builds. Ordinary connections keep the
+original layout. Estimate the clock offset from the midpoint of the
+shortest of eight round trips. Half that round trip bounds initial offset
+error assuming stable clocks. Reconnect for fresh calibration after sleep
+or before a new trial. Drift can accumulate over long sessions.
+
+Measure from the start of synthetic capture or receipt of screencopy
+Ready (before packing, excluding compositor readback) to the return of
+Windows Present. Report p50 and p95 per 120 presented frames. Discard
+partial batches on mode changes. This excludes panel scanout and cannot
+measure input-to-photon delay. The Linux bench ends at CPU reconstruction.
+Guest times affect only the diagnostic output.
 
 ## Input, resize and disconnect
 

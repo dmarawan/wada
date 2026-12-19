@@ -85,7 +85,7 @@ pub fn serve(
     mut input: impl FnMut(Input),
 ) -> Result<()> {
     let mut session = Session::new(Side::Guest);
-    let Message::Hello(mut mode) = session.receive(&mut stream)? else {
+    let Message::Hello(mut mode) = crate::timing::hello(&mut session, &mut stream)? else {
         return Ok(());
     };
     session.send(&mut stream, &Message::Ready(mode))?;
@@ -119,6 +119,7 @@ pub fn serve(
                 damage(mode, last_tick, now)
             };
             last_tick = now;
+            let captured_ns = crate::timing::now();
             let pixels = capture(&grid, mode, area, now);
             if sequence <= 2 * PHASE {
                 bytes += pixels.len();
@@ -126,6 +127,7 @@ pub fn serve(
             session.send(
                 &mut stream,
                 &Message::Frame(Frame {
+                    captured_ns,
                     sequence,
                     base: if full { 0 } else { base },
                     rects: vec![area],

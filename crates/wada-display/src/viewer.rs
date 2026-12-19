@@ -339,6 +339,9 @@ fn display(
         },
         _ => mode,
     };
+    let mut age = (measure || std::env::var("WADA_FRAME_AGE").as_deref() == Ok("1"))
+        .then(|| crate::timing::Age::calibrate(&mut v, &mut stream))
+        .transpose()?;
     v.send(&mut stream, &Message::Hello(hello))?;
     // SAFETY: Only compares window handles.
     let foreground = unsafe { GetForegroundWindow() } == hwnd;
@@ -411,6 +414,9 @@ fn display(
         let frame = match v.receive(&mut stream)? {
             Message::Close => return Ok(()),
             Message::Ready(_) | Message::Configured(_) => {
+                if let Some(age) = &mut age {
+                    age.reset();
+                }
                 start = Instant::now();
                 bytes = 0;
                 continue;
@@ -450,6 +456,9 @@ fn display(
                 continue;
             }
             Err(err) => return Err(err),
+        }
+        if let Some(age) = &mut age {
+            age.record(mode, frame.captured_ns);
         }
         if measure {
             bytes += frame.pixels.len();
