@@ -9,10 +9,18 @@ on:
   pull_request:
     paths: ['packaging/arch/wada-hyprland/**', 'crates/wada-display/**', '.github/workflows/wada-hyprland.yml']
   workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
   build-and-serve:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        flavour: [arch, omarchy]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -23,8 +31,28 @@ jobs:
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
             > "$RUNNER_TEMP/test-binary"
           cp "$(cat "$RUNNER_TEMP/test-binary")" "$RUNNER_TEMP/wada-display-test"
-      - name: Build the package and serve its headless output
+      - name: Resolve the guest's Hyprland stack
+        id: stack
         run: |
-          docker run --rm -v "$PWD:/src:ro" \
+          mkdir packages
+          docker run -d --name build -v "$PWD/packaging/arch/wada-hyprland:/recipe:ro" \
+            -v "$PWD/packages:/packages" \
             -v "$RUNNER_TEMP/wada-display-test:/wada-display-test:ro" \
-            archlinux:latest bash /src/packaging/arch/wada-hyprland/ci.sh
+            archlinux:latest sleep infinity
+          docker exec build bash /recipe/dependencies.sh ${{ matrix.flavour }}
+          docker exec build pacman -Q | grep -E '^(hypr|aquamarine |libdisplay-info |wayland |re2 |libzip |glaze |tomlplusplus )' | tee stack
+          echo "abi=$(sha256sum stack | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      # The main branch primes this cache for PRs and release tags.
+      - uses: actions/cache@v4
+        with:
+          path: packages
+          key: hyprland-${{ matrix.flavour }}-${{ hashFiles('packaging/arch/wada-hyprland/**') }}-${{ steps.stack.outputs.abi }}
+      - name: Build on a miss and exercise the installed package even on a hit
+        run: docker exec build bash /recipe/ci.sh ${{ matrix.flavour }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wada-hyprland-${{ matrix.flavour }}
+          path: packages/*.pkg.tar.zst
+          if-no-files-found: error
+      - if: always()
+        run: docker rm -f build
