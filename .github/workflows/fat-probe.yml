@@ -1,0 +1,33 @@
+name: fat-probe
+on: [push]
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/gpu-transfer-size'
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        run: |
+          foreach ($mb in 1024, 3840) {
+            foreach ($way in 'Format-Volume', 'format.com') {
+              $vhd = "$env:RUNNER_TEMP\t-$mb-$way.vhdx"
+              "create vdisk file=`"$vhd`" maximum=$mb type=expandable`nselect vdisk file=`"$vhd`"`nattach vdisk" | Set-Content "$env:RUNNER_TEMP\dp.txt"
+              diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Null
+              $disk = Get-Disk | Where-Object Location -eq $vhd
+              Initialize-Disk -Number $disk.Number -PartitionStyle GPT
+              $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize
+              try {
+                if ($way -eq 'Format-Volume') {
+                  Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel WADAGPU -Confirm:$false -ErrorAction Stop | Out-Null
+                } else {
+                  $path = ($part | Get-Volume).Path
+                  "path $path"
+                  format.com $path /FS:FAT32 /Q /V:WADAGPU /Y
+                  if ($LASTEXITCODE) { throw "format.com exit $LASTEXITCODE" }
+                }
+                $v = $part | Get-Volume
+                "$mb MB $way OK: $($v.FileSystem) $($v.FileSystemLabel) $($v.Size)"
+              } catch { "$mb MB $way FAILED: $_" }
+              "select vdisk file=`"$vhd`"`ndetach vdisk" | Set-Content "$env:RUNNER_TEMP\dp.txt"
+              diskpart /s "$env:RUNNER_TEMP\dp.txt" | Out-Null
+            }
+          }
