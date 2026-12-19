@@ -7,6 +7,7 @@ use std::mem::size_of;
 use std::ptr;
 use std::sync::OnceLock;
 
+use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Networking::WinSock::{
     AF_HYPERV, INVALID_SOCKET, POLLRDNORM, SOCK_STREAM, SOCKADDR, SOCKET, WSADATA, WSAGetLastError,
     WSAPOLLFD, WSAPoll, WSAStartup, accept, bind, closesocket, listen, recv, send, socket,
@@ -47,6 +48,23 @@ fn to_guid(g: Guid) -> GUID {
 
 struct Socket(SOCKET);
 
+impl Socket {
+    // Winsock handles are inheritable by default, and Wada starts vmconnect
+    // and the display window after it listens: a window left open from an
+    // earlier session kept the port bound (error 10048 on the next start).
+    fn own(s: SOCKET) -> io::Result<Socket> {
+        if s == INVALID_SOCKET {
+            return Err(last_error());
+        }
+        let socket = Socket(s);
+        // SAFETY: `s` is an open socket, which is a kernel handle.
+        if unsafe { SetHandleInformation(s as HANDLE, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(socket)
+    }
+}
+
 impl Drop for Socket {
     fn drop(&mut self) {
         // SAFETY: `self.0` is an open socket, closed only here.
@@ -67,11 +85,9 @@ impl Listener {
     pub fn bind(vm: Guid, service: Guid) -> io::Result<Listener> {
         startup()?;
         // SAFETY: plain arguments.
-        let s = unsafe { socket(i32::from(AF_HYPERV), SOCK_STREAM, HV_PROTOCOL_RAW as i32) };
-        if s == INVALID_SOCKET {
-            return Err(last_error());
-        }
-        let socket = Socket(s);
+        let socket = Socket::own(unsafe {
+            socket(i32::from(AF_HYPERV), SOCK_STREAM, HV_PROTOCOL_RAW as i32)
+        })?;
         let addr = SOCKADDR_HV {
             Family: AF_HYPERV,
             Reserved: 0,
@@ -111,10 +127,7 @@ impl Listener {
                     &mut len,
                 )
             };
-            if s == INVALID_SOCKET {
-                return Err(last_error());
-            }
-            let stream = Stream(Socket(s));
+            let stream = Stream(Socket::own(s)?);
             if same_guid(&peer.VmId, &self.vm) {
                 return Ok(stream);
             }

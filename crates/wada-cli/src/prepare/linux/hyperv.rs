@@ -137,7 +137,9 @@ pub const SESSION_ENTRY_CONTENTS: &str = "# Written by wada prepare: Hyprland's 
     DesktopNames=Hyprland\n";
 
 // The probe asks the Wada window itself: wada-hyprland has no screen of its
-// own, so without the window the desktop would be invisible. Hyprland on
+// own, so without the window the desktop would be invisible. --version proves
+// it still loads: built against other Hyprland libraries than the ones
+// installed, it exits at once and takes the session with it (seen). Hyprland on
 // hyperv_drm crashes with d3d12 (seen), which an older
 // profile.d script exported for the whole session, so that branch drops it.
 pub const SESSION_SCRIPT_CONTENTS: &str = "# Written by wada prepare: under Hyper-V with a GPU share and the Wada display\n\
@@ -146,7 +148,7 @@ pub const SESSION_SCRIPT_CONTENTS: &str = "# Written by wada prepare: under Hype
     # Removed by wada prepare --undo.\n\
     wsl=/usr/lib/wsl/lib\n\
     if [ \"$(systemd-detect-virt --vm 2>/dev/null)\" = microsoft ] && [ -e /dev/dxg ] &&\n    \
-    [ -e \"$wsl/libd3d12.so\" ] && [ -x /usr/bin/wada-hyprland ] &&\n    \
+    [ -e \"$wsl/libd3d12.so\" ] && /usr/bin/wada-hyprland --version >/dev/null 2>&1 &&\n    \
     wada-display probe 2>/dev/null; then\n    \
     export GALLIUM_DRIVER=d3d12 LD_LIBRARY_PATH=\"$wsl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\n    \
     # Apps that uwsm starts take the user manager's environment.\n    \
