@@ -1,0 +1,30 @@
+name: vhd-probe
+on: [push]
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/gpu-transfer-size'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked -p wada-cli
+      - shell: pwsh
+        run: |
+          $src = "$env:RUNNER_TEMP\src"
+          New-Item -ItemType Directory -Force "$src\lib\sub", "$src\drv" | Out-Null
+          [IO.File]::WriteAllBytes("$src\lib\libd3d12.so", [byte[]]::new(30MB))
+          Set-Content "$src\lib\sub\a.txt" hi
+          Set-Content "$src\drv\nvwgf2um.dll" dll
+          Set-Content "$src\host.txt" "gpu=x"
+          $vhd = "$env:RUNNER_TEMP\t.vhd"
+          .\target\debug\wada.exe transfer-image --out $vhd --label WADAGPU --tree "lib=$src\lib" --tree "drivers/nv_dispig.inf_amd64_x=$src\drv" --file "wada-host.txt=$src\host.txt"
+          if ($LASTEXITCODE) { throw "exit $LASTEXITCODE" }
+          $img = Mount-DiskImage -ImagePath $vhd -PassThru
+          Start-Sleep 3
+          $vol = Get-Volume | Where-Object FileSystemLabel -eq 'WADAGPU'
+          $vol | Format-List FileSystem, FileSystemLabel, Size, DriveLetter
+          if (-not $vol) { Get-Disk | Format-List; throw 'no WADAGPU volume' }
+          if ($vol.FileSystem -ne 'FAT32') { throw "file system $($vol.FileSystem)" }
+          if (Get-Command Convert-VHD -ErrorAction SilentlyContinue) { 'Convert-VHD available' } else { 'no Convert-VHD here' }
+          Dismount-DiskImage -ImagePath $vhd | Out-Null
+          'VHD OK'

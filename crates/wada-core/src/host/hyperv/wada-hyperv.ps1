@@ -203,51 +203,22 @@ switch ($env:WADA_HV_ACTION) {
         }
         "Writing the GPU transfer disk from $driver"
         $new = "$path.new.vhdx"
-        $mount = "$path.mnt"
-        foreach ($old in $new, $keyPath) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
-        $bytes = ($files | Measure-Object -Property Length -Sum).Sum
-        # [int64]: with 1GB alone PowerShell picks Max(int, int), and a driver
-        # store of a few GB overflows it.
-        $size = [math]::Max([int64]1GB, [int64]([math]::Ceiling(($bytes * 1.1 + 256MB) / 256MB) * 256MB))
-        New-VHD -Path $new -SizeBytes $size -Dynamic | Out-Null
-        $disk = Mount-VHD -Path $new -Passthru | Get-Disk
+        $raw = "$path.new.vhd"
+        $hostFile = "$path.host.txt"
+        foreach ($old in $new, $raw, $keyPath) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
+        # wada.exe writes the FAT32 file system itself: Format-Volume and
+        # diskpart refused to on a real PC, with nothing in the event log.
+        $leaf = (Split-Path -Leaf $driver).ToLowerInvariant()
+        [IO.File]::WriteAllText($hostFile, "gpu=$($gpu.Name)`ndriver=$leaf`n")
+        $imageArgs = @('transfer-image', '--out', $raw, '--label', 'WADAGPU')
+        foreach ($dir in $libs) { $imageArgs += @('--tree', "lib=$dir") }
+        $imageArgs += @('--tree', "drivers/$leaf=$driver", '--file', "wada-host.txt=$hostFile")
         try {
-            if ($disk.Location -ne $new) { throw "Mounted disk $($disk.Number) is not $new; stopping." }
-            Initialize-Disk -Number $disk.Number -PartitionStyle GPT
-            # No drive letter: with one, Explorer can grab the raw volume to offer
-            # formatting it, and Format-Volume then fails with Invalid Parameter.
-            $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter:$false
-            try {
-                Format-Volume -Partition $part -FileSystem FAT32 -NewFileSystemLabel WADAGPU -Confirm:$false -ErrorAction Stop | Out-Null
-            } catch {
-                # diskpart formats through VDS, which has worked where the
-                # storage WMI provider refused.
-                "Format-Volume failed ($_); formatting with diskpart."
-                $script = "$path.diskpart.txt"
-                "select disk $($disk.Number)`nselect partition $($part.PartitionNumber)`nformat fs=fat32 quick label=WADAGPU" |
-                    Set-Content -LiteralPath $script -Encoding ascii
-                $out = diskpart /s $script
-                $code = $LASTEXITCODE
-                Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
-                if ($code) { throw "diskpart could not format the transfer disk:`n$($out -join "`n")" }
-            }
-            # A folder, not a drive letter: no Explorer window, no letter taken.
-            New-Item -ItemType Directory -Force -Path $mount | Out-Null
-            Add-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber -AccessPath $mount
-            try {
-                $lib = Join-Path $mount 'lib'
-                $drivers = Join-Path $mount 'drivers'
-                New-Item -ItemType Directory -Force -Path $lib, $drivers | Out-Null
-                foreach ($dir in $libs) { Copy-Item -Path (Join-Path $dir '*') -Destination $lib -Recurse -Force }
-                $leaf = (Split-Path -Leaf $driver).ToLowerInvariant()
-                Copy-Item -LiteralPath $driver -Destination (Join-Path $drivers $leaf) -Recurse -Force
-                [IO.File]::WriteAllText((Join-Path $mount 'wada-host.txt'), "gpu=$($gpu.Name)`ndriver=$leaf`n")
-            } finally {
-                Remove-PartitionAccessPath -DiskNumber $disk.Number -PartitionNumber $part.PartitionNumber -AccessPath $mount
-            }
+            & $env:WADA_EXE @imageArgs
+            if ($LASTEXITCODE) { throw "wada.exe could not write the transfer disk (exit $LASTEXITCODE)" }
+            Convert-VHD -Path $raw -DestinationPath $new -VHDType Dynamic
         } finally {
-            Dismount-VHD -Path $new
-            Remove-Item -LiteralPath $mount -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $raw, $hostFile -Force -ErrorAction SilentlyContinue
         }
         Move-Item -LiteralPath $new -Destination $path -Force
         [IO.File]::WriteAllText($keyPath, $key)
