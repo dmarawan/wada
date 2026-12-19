@@ -206,7 +206,9 @@ switch ($env:WADA_HV_ACTION) {
         $mount = "$path.mnt"
         foreach ($old in $new, $keyPath) { Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue }
         $bytes = ($files | Measure-Object -Property Length -Sum).Sum
-        $size = [math]::Max(1GB, [math]::Ceiling(($bytes * 1.1 + 256MB) / 256MB) * 256MB)
+        # [int64]: with 1GB alone PowerShell picks Max(int, int), and a driver
+        # store of a few GB overflows it.
+        $size = [math]::Max([int64]1GB, [int64]([math]::Ceiling(($bytes * 1.1 + 256MB) / 256MB) * 256MB))
         New-VHD -Path $new -SizeBytes $size -Dynamic | Out-Null
         $disk = Mount-VHD -Path $new -Passthru | Get-Disk
         try {
