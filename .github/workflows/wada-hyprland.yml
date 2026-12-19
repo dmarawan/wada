@@ -20,7 +20,7 @@ jobs:
       - name: Build the round trip test
         run: |
           cargo test --locked -p wada-display --no-run --message-format=json \
-            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "wada_display") | .executable' \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
             > "$RUNNER_TEMP/test-binary"
           cp "$(cat "$RUNNER_TEMP/test-binary")" "$RUNNER_TEMP/wada-display-test"
       - name: Build the package and serve its headless output
