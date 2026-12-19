@@ -42,6 +42,7 @@ struct Output {
     wl: wl_output::WlOutput,
     name: Option<String>,
     size: (i32, i32),
+    refresh: i32,
 }
 
 #[derive(Default)]
@@ -92,8 +93,11 @@ impl Dispatch<wl_output::WlOutput, usize> for State {
                 flags: WEnum::Value(f),
                 width,
                 height,
-                ..
-            } if f.contains(wl_output::Mode::Current) => s.outputs[*i].size = (width, height),
+                refresh,
+            } if f.contains(wl_output::Mode::Current) => {
+                s.outputs[*i].size = (width, height);
+                s.outputs[*i].refresh = refresh;
+            }
             _ => (),
         }
     }
@@ -390,6 +394,7 @@ impl Desktop {
                         wl,
                         name: None,
                         size: (0, 0),
+                        refresh: 0,
                     });
                 }
             }
@@ -537,11 +542,17 @@ impl Desktop {
             // away, so the output's own size decides. Failed still counts.
             let size = (m.width as i32, m.height as i32);
             let i = self.output;
-            self.wait("the new output size", |s| {
-                s.outputs[i].size == size || s.applied.is_some_and(|ok| !ok)
+            // A monitor move can change just refresh. wl_output reports
+            // millihertz, or zero when the compositor has no timing data.
+            let matches = |s: &State| {
+                let o = &s.outputs[i];
+                o.size == size && (o.refresh == 0 || o.refresh.abs_diff(m.hz as i32 * 1000) < 1000)
+            };
+            self.wait("the new output mode", |s| {
+                matches(s) || s.applied.is_some_and(|ok| !ok)
             })?;
             config.destroy();
-            if self.state.outputs[i].size == size {
+            if matches(&self.state) {
                 return Ok(());
             }
         }

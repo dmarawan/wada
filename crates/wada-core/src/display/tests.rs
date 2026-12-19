@@ -107,10 +107,29 @@ fn bad_modes_and_handshake() {
     for m in [
         Mode { width: 319, ..M },
         Mode { height: 199, ..M },
-        Mode { width: 1921, ..M },
-        Mode { height: 1081, ..M },
+        Mode {
+            width: MAX_EDGE + 1,
+            ..M
+        },
+        Mode {
+            height: MAX_EDGE + 1,
+            ..M
+        },
         Mode { hz: 0, ..M },
-        Mode { hz: 61, ..M },
+        Mode {
+            hz: MAX_HZ + 1,
+            ..M
+        },
+        Mode {
+            width: 3840,
+            height: 2161,
+            ..M
+        },
+        Mode {
+            width: u32::MAX,
+            height: u32::MAX,
+            ..M
+        },
     ] {
         assert!(
             Session::new(Side::Viewer)
@@ -201,9 +220,9 @@ fn receipts_refresh_resize_and_generations() {
     );
     exchange(&mut g, &mut v, full(3));
     let mode = Mode {
-        width: 1920,
-        height: 1080,
-        ..M
+        width: 3840,
+        height: 2160,
+        hz: MAX_HZ,
     };
     exchange(&mut v, &mut g, Message::Resize(mode));
     assert!(v.send(&mut vec![], &Message::Resize(M)).is_err());
@@ -242,7 +261,7 @@ fn receipts_refresh_resize_and_generations() {
             sequence: 1,
             base: 0,
             rects: vec![mode.screen()],
-            pixels: vec![255; 1920 * 1080 * 4],
+            pixels: vec![255; MAX_PIXELS as usize * 4],
         }),
     );
     reject(&g, &ack);
