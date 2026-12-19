@@ -45,6 +45,37 @@ struct Output {
     refresh: i32,
 }
 
+struct Observed {
+    size: (i32, i32),
+    refresh: i32,
+    applied: Option<bool>,
+    offered: Option<(u32, u32)>,
+}
+
+impl Observed {
+    fn probe(&self, m: Mode, elapsed: Duration) -> bool {
+        // Prefer a matching mode event, especially for a refresh-only
+        // change. A stale wl_output must not veto a valid screencopy.
+        let current = self.size == (m.width as i32, m.height as i32)
+            && (self.refresh == 0 || self.refresh.abs_diff(m.hz as i32 * 1000) < 1000);
+        current || self.applied == Some(true) || elapsed >= Duration::from_millis(200)
+    }
+
+    fn report(&self, m: Mode) -> String {
+        format!(
+            "requested={}x{}@{} mHz, wl_output={}x{}@{} mHz, applied={:?}, screencopy={:?}",
+            m.width,
+            m.height,
+            m.hz * 1000,
+            self.size.0,
+            self.size.1,
+            self.refresh,
+            self.applied,
+            self.offered
+        )
+    }
+}
+
 #[derive(Default)]
 struct Capture {
     format: Option<(wl_shm::Format, u32, u32, u32)>,
@@ -494,18 +525,9 @@ impl Desktop {
         Ok(fds.get(1).is_some_and(|f| f.revents != 0))
     }
 
-    fn wait(&mut self, what: &str, mut done: impl FnMut(&State) -> bool) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !done(&self.state) {
-            ensure!(Instant::now() < deadline, "timed out waiting for {what}");
-            self.pump(None, 100)?;
-        }
-        Ok(())
-    }
-
-    /// Give the output exactly this mode at scale 1, so captured buffers
-    /// match the viewer's pixels.
-    fn configure(&mut self, m: Mode) -> Result<()> {
+    /// Confirm the mode against a complete, correctly sized base frame.
+    /// The next connection might start at the very size that timed out.
+    fn configure(&mut self, m: Mode) -> Result<Frame> {
         self.cancel();
         // A cancelled damage copy may still have the old buffer. Never
         // reuse it in another generation, even when restoring the same size.
@@ -536,27 +558,73 @@ impl Desktop {
             let entry = config.enable_head(&head, &self.qh, ());
             entry.set_custom_mode(m.width as i32, m.height as i32, m.hz as i32 * 1000);
             entry.set_scale(1.0);
-            config.apply();
             self.state.applied = None;
-            // Hyprland can apply a mode without sending Succeeded right
-            // away, so the output's own size decides. Failed still counts.
-            let size = (m.width as i32, m.height as i32);
-            let i = self.output;
-            // A monitor move can change just refresh. wl_output reports
-            // millihertz, or zero when the compositor has no timing data.
-            let matches = |s: &State| {
-                let o = &s.outputs[i];
-                o.size == size && (o.refresh == 0 || o.refresh.abs_diff(m.hz as i32 * 1000) < 1000)
-            };
-            self.wait("the new output mode", |s| {
-                matches(s) || s.applied.is_some_and(|ok| !ok)
-            })?;
+            config.apply();
+            let result = self.first_frame(m);
+            // Even a timeout must release this configuration before the
+            // next viewer tries to reuse the Wayland connection.
             config.destroy();
-            if matches(&self.state) {
-                return Ok(());
+            if let Some(frame) = result? {
+                return Ok(frame);
             }
         }
         bail!("the compositor refused {}x{}@{}", m.width, m.height, m.hz)
+    }
+
+    fn first_frame(&mut self, m: Mode) -> Result<Option<Frame>> {
+        let start = Instant::now();
+        let mut next_probe = start;
+        let mut offered = None;
+        loop {
+            let o = &self.state.outputs[self.output];
+            let elapsed = start.elapsed();
+            let observed = Observed {
+                size: o.size,
+                refresh: o.refresh,
+                applied: self.state.applied,
+                offered,
+            };
+            if observed.applied == Some(false) {
+                eprintln!("output configuration refused: {}", observed.report(m));
+                self.cancel();
+                return Ok(None);
+            }
+            if elapsed >= Duration::from_secs(5) {
+                bail!(
+                    "timed out waiting for the new output mode: {}",
+                    observed.report(m)
+                );
+            }
+
+            if self.frame.is_none() && Instant::now() >= next_probe && observed.probe(m, elapsed) {
+                self.start_capture(1, 0);
+            }
+            if self.frame.is_some() {
+                let capture = &self.state.capture;
+                if let Some((_, w, h, _)) = capture.format {
+                    offered = Some((w, h));
+                }
+                // The first offer may still describe the pre-resize buffer.
+                // Never copy it into the new generation or use its stride.
+                if capture.failed
+                    || capture
+                        .format
+                        .is_some_and(|(_, w, h, _)| (w, h) != (m.width, m.height))
+                {
+                    self.cancel();
+                    self.buffer = None;
+                    next_probe = Instant::now() + Duration::from_millis(40);
+                } else if let Some(frame) = self.poll_capture(m)? {
+                    let observed = Observed {
+                        offered,
+                        ..observed
+                    };
+                    eprintln!("output confirmed: {}", observed.report(m));
+                    return Ok(Some(frame));
+                }
+            }
+            self.pump(None, 40)?;
+        }
     }
 
     fn cancel(&mut self) {
@@ -741,22 +809,12 @@ impl Desktop {
         let Message::Hello(mode) = crate::timing::hello(session, stream)? else {
             return Ok(());
         };
-        self.configure(mode)?;
+        let base = self.configure(mode)?;
         session.send(stream, &Message::Ready(mode))?;
+        session.send(stream, &Message::Frame(base))?;
         loop {
             if let Some(m) = session.pending().filter(|_| !session.outstanding()) {
-                self.configure(m)?;
-                // A mode event can precede the compositor's first buffer.
-                // Confirm only once we have the full new base in hand.
-                self.start_capture(1, 0);
-                let deadline = Instant::now() + Duration::from_secs(5);
-                let base = loop {
-                    if let Some(frame) = self.poll_capture(m)? {
-                        break frame;
-                    }
-                    ensure!(Instant::now() < deadline, "no frame after resize");
-                    self.pump(None, 100)?;
-                };
+                let base = self.configure(m)?;
                 session.send(stream, &Message::Configured(m))?;
                 // A minimize can retire the last old-size frame with
                 // Refresh while Resize is pending. Wait for visibility

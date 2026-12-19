@@ -9,8 +9,9 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
 use windows_sys::Win32::Networking::WinSock::{
-    AF_HYPERV, INVALID_SOCKET, POLLRDNORM, SOCK_STREAM, SOCKADDR, SOCKET, WSADATA, WSAGetLastError,
-    WSAPOLLFD, WSAPoll, WSAStartup, accept, bind, closesocket, listen, recv, send, socket,
+    AF_HYPERV, FIONBIO, INVALID_SOCKET, POLLRDNORM, POLLWRNORM, SOCK_STREAM, SOCKADDR, SOCKET,
+    WSADATA, WSAGetLastError, WSAPOLL_EVENT_FLAGS, WSAPOLLFD, WSAPoll, WSAStartup, accept, bind,
+    closesocket, ioctlsocket, listen, recv, send, socket,
 };
 use windows_sys::Win32::System::Hypervisor::{HV_PROTOCOL_RAW, SOCKADDR_HV};
 use windows_sys::core::GUID;
@@ -154,12 +155,31 @@ fn guid_text(g: &GUID) -> String {
 pub struct Stream(Socket);
 
 impl Stream {
+    /// Opt in on an accepted connection only. The listener and the
+    /// blocking disk server retain their original socket semantics.
+    pub fn set_nonblocking(&self, enabled: bool) -> io::Result<()> {
+        let mut value = u32::from(enabled);
+        // SAFETY: This stream owns the socket and the flag lives through the call.
+        if unsafe { ioctlsocket(self.0.0, FIONBIO, &mut value) } != 0 {
+            return Err(last_error());
+        }
+        Ok(())
+    }
+
+    pub fn writable(&self, timeout_ms: i32) -> io::Result<bool> {
+        self.poll(POLLWRNORM, timeout_ms)
+    }
+
     /// Wait up to `timeout_ms` for data or a hangup, so one thread can
     /// read a stream and still do other work while the peer is quiet.
     pub fn readable(&self, timeout_ms: i32) -> io::Result<bool> {
+        self.poll(POLLRDNORM, timeout_ms)
+    }
+
+    fn poll(&self, events: WSAPOLL_EVENT_FLAGS, timeout_ms: i32) -> io::Result<bool> {
         let mut entry = WSAPOLLFD {
             fd: self.0.0,
-            events: POLLRDNORM,
+            events,
             revents: 0,
         };
         // SAFETY: one valid, writable poll entry for an open socket.

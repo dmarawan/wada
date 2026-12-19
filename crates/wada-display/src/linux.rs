@@ -2,7 +2,7 @@ use crate::grid;
 use anyhow::{Context, Result, bail};
 use std::{
     fs::File,
-    io,
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd},
         unix::net::UnixStream,
@@ -227,11 +227,23 @@ fn probe() -> Result<()> {
 
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
-        Some("send") => grid::serve(
-            connect().context("connecting to host CID 2 on the Wada display port")?,
-            clock(std::env::args().nth(2).as_deref() == Some("pauses")),
-            log,
-        ),
+        Some("send") => {
+            let scenario = std::env::args().nth(2);
+            if scenario.as_deref() == Some("stall") {
+                // The diskless fixture leaves a reply unfinished past the
+                // viewer's deadline. The same window must accept the grid.
+                let mut partial = connect()?;
+                // Start the stall after the viewer has initialized D3D.
+                partial.read_exact(&mut [0; 16])?;
+                partial.write_all(&[1])?;
+                thread::sleep(Duration::from_secs(7));
+            }
+            grid::serve(
+                connect().context("connecting to host CID 2 on the Wada display port")?,
+                clock(scenario.as_deref() == Some("pauses")),
+                log,
+            )
+        }
         Some("bench") => {
             println!("AF_UNIX local stream with CPU receiver, paced at 60 Hz");
             for (width, height) in [(1280, 720), (1920, 1080)] {
@@ -247,7 +259,7 @@ pub fn run() -> Result<()> {
         Some("session") => session(&std::env::args().skip(2).collect::<Vec<_>>()),
         Some("probe") => probe(),
         _ => bail!(
-            "usage: wada-display session [options] | probe | gpu-probe | send [pauses] | bench"
+            "usage: wada-display session [options] | probe | gpu-probe | send [pauses|stall] | bench"
         ),
     }
 }

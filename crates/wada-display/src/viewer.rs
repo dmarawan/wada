@@ -3,9 +3,9 @@ mod shortcuts;
 use anyhow::{Context, Result, ensure};
 use graphics::Graphics;
 use std::{
-    io::{Read, Write},
+    io::{self, Read, Write},
     sync::{
-        Arc, Mutex, OnceLock,
+        OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     },
@@ -239,44 +239,49 @@ fn size(hwnd: HWND) -> Result<Option<(u32, u32)>> {
     Ok(Some((r.right as u32, r.bottom as u32)))
 }
 
-// hvsock is shared with disk service. Keep the display-only timeout
-// out of that API. The window thread can end this standalone process
-// even if a partial receive blocks the worker indefinitely.
-#[derive(Clone, Default)]
-struct Watch(Arc<Mutex<Option<Instant>>>);
+// A blocked peer must unwind only display(), so the same process keeps
+// its HWND and VM-checked listener. Bound both directions, including a
+// peer that leaves half a header on the wire or stops taking receipts.
+struct Connection(hvsock::Stream);
 
-impl Watch {
-    fn mark(&self, active: bool) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = active.then(Instant::now);
-    }
-    fn stalled(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(5))
-    }
+fn stalled() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "display connection stalled")
 }
 
-struct Connection {
-    stream: hvsock::Stream,
-    watch: Watch,
+impl Connection {
+    fn transfer(
+        &mut self,
+        wait: fn(&hvsock::Stream, i32) -> io::Result<bool>,
+        mut transfer: impl FnMut(&mut hvsock::Stream) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match transfer(&mut self.0) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                result => return result,
+            }
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if remaining == 0 || !wait(&self.0, remaining as i32)? {
+                return Err(stalled());
+            }
+        }
+    }
 }
 
 impl Read for Connection {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.stream.read(buf)?;
-        self.watch.mark(true);
-        Ok(n)
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.transfer(hvsock::Stream::readable, |s| s.read(buf))
     }
 }
 
 impl Write for Connection {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.watch.mark(true);
-        self.stream.write(buf)
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.transfer(hvsock::Stream::writable, |s| s.write(buf))
     }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.stream.flush()
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
     }
 }
 
@@ -361,7 +366,7 @@ impl Input {
 }
 
 fn display(
-    mut stream: Connection,
+    socket: hvsock::Stream,
     events: &Receiver<Event>,
     hwnd: HWND,
     mode: Mode,
@@ -369,6 +374,8 @@ fn display(
 ) -> Result<()> {
     use crate::resize::{Resize, fit};
 
+    socket.set_nonblocking(true)?;
+    let mut stream = Connection(socket);
     let mut graphics = device(hwnd)?;
     let mut recovering = false;
     let mut v = Session::new(Side::Viewer);
@@ -392,14 +399,11 @@ fn display(
     };
     ACTIVE.store(true, Ordering::Relaxed);
     let mut resize = Resize::new(hello, Instant::now());
+    let mut awaiting_mode = None;
     let mut hidden = false;
     let mut start = Instant::now();
     let mut bytes = 0;
     loop {
-        // There is no deadline on the first byte of an idle frame.
-        if v.mode().is_some() {
-            stream.watch.mark(false);
-        }
         ensure!(
             !OVERFLOW.load(Ordering::Relaxed),
             "the window produced input faster than the guest took it"
@@ -450,12 +454,22 @@ fn display(
             }
         }
 
-        if !stream.stream.readable(10)? {
+        // Keep draining input during mode changes. Allow the guest its
+        // five-second mode deadline plus time to report the result.
+        // An idle desktop owes no frame and can wait indefinitely.
+        if v.mode().is_none() || v.pending().is_some() {
+            awaiting_mode.get_or_insert_with(Instant::now);
+        }
+        if !stream.0.readable(10)? {
+            if awaiting_mode.is_some_and(|t| t.elapsed() >= Duration::from_secs(7)) {
+                return Err(stalled().into());
+            }
             continue;
         }
         let frame = match v.receive(&mut stream)? {
             Message::Close => return Ok(()),
             Message::Ready(_) | Message::Configured(_) => {
+                awaiting_mode = None;
                 if let Some(age) = &mut age {
                     age.reset();
                 }
@@ -553,8 +567,6 @@ pub fn run() -> Result<()> {
     let hwnd = window(mode, true)?;
     let handle = hwnd.0 as usize;
     // Keep accepting, socket reads and presentation off the message pump.
-    let watch = Watch::default();
-    let worker_watch = watch.clone();
     // One guest at a time. A second connection waits in the backlog until
     // the first ends, and a guest that goes away can connect again while
     // the window stays open.
@@ -562,27 +574,28 @@ pub fn run() -> Result<()> {
         loop {
             let stream = listener.accept()?;
             let hwnd = HWND(handle as _);
-            let result = display(
-                Connection {
-                    stream,
-                    watch: worker_watch.clone(),
-                },
-                &events,
-                hwnd,
-                mode,
-                measure,
-            );
+            let result = display(stream, &events, hwnd, mode, measure);
             shortcuts::INTERACTIVE.store(false, Ordering::Release);
             ACTIVE.store(false, Ordering::Relaxed);
-            worker_watch.mark(false);
-            if measure {
+            let timeout = result.as_ref().is_err_and(|err| {
+                err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+                })
+            });
+            if measure && !timeout {
                 return result;
+            }
+            if measure {
+                println!("Stalled display connection retired");
             }
             match result {
                 Ok(()) => println!("Linux closed the display; waiting for it to connect again."),
                 Err(err) => eprintln!("Display connection ended: {err:#}; waiting for Linux."),
             }
             while events.try_recv().is_ok() {}
+            OVERFLOW.store(false, Ordering::Relaxed);
         }
     });
     // SAFETY: Only the creating thread pumps messages for this window.
@@ -590,7 +603,6 @@ pub fn run() -> Result<()> {
         let _shortcuts = shortcuts::Guard;
         let mut msg = MSG::default();
         while !worker.is_finished() {
-            ensure!(!watch.stalled(), "display connection stalled");
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
                     return Ok(());

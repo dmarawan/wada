@@ -92,6 +92,10 @@ fn compositor_round_trip() {
             (2560, 1440, 144),
             (1365, 767, 60),
             (640, 400, 60),
+            (1280, 720, 75),
+            (1920, 1009, 75),
+            (1280, 720, 75),
+            (1920, 1009, 75),
         ] {
             let m = Mode { width, height, hz };
             v.send(&mut rx, &Message::Resize(m)).unwrap();
@@ -108,4 +112,57 @@ fn compositor_round_trip() {
     });
     desktop.serve(tx).unwrap();
     viewer.join().unwrap();
+
+    // Simulate the event cache missing the last transition. The output
+    // really is maximized, and no further event is needed to prove it.
+    desktop.queue.roundtrip(&mut desktop.state).unwrap();
+    desktop.state.outputs[desktop.output].size = (1280, 720);
+    desktop.state.outputs[desktop.output].refresh = 60000;
+    desktop.state.applied = None;
+    eprintln!("test: withholding the mode event");
+    let m = Mode {
+        width: 1920,
+        height: 1009,
+        hz: 75,
+    };
+    let base = desktop.first_frame(m).unwrap().unwrap();
+    assert_eq!(base.rects, [m.screen()]);
+    assert_eq!(base.pixels.len(), 1920 * 1009 * 4);
+}
+
+#[test]
+fn stale_mode_events_only_delay_probing_the_real_frame() {
+    let wanted = Mode {
+        width: 1920,
+        height: 1009,
+        hz: 75,
+    };
+    let mut seen = Observed {
+        size: (1280, 720),
+        refresh: 75000,
+        applied: None,
+        offered: Some((1280, 720)),
+    };
+    assert!(!seen.probe(wanted, Duration::ZERO));
+    assert!(seen.probe(wanted, Duration::from_millis(200)));
+    seen.applied = Some(true);
+    assert!(seen.probe(wanted, Duration::ZERO));
+    seen.size = (1920, 1009);
+    seen.applied = None;
+    seen.refresh = 60000;
+    assert!(!seen.probe(wanted, Duration::ZERO));
+    assert!(seen.probe(wanted, Duration::from_millis(200)));
+    let info = seen.report(wanted);
+    for field in [
+        "requested=1920x1009@75000 mHz",
+        "wl_output=1920x1009@60000 mHz",
+        "applied=None",
+        "screencopy=Some((1280, 720))",
+    ] {
+        assert!(info.contains(field), "{info}");
+    }
+    for refresh in [0, 74999, 75000] {
+        seen.refresh = refresh;
+        assert!(seen.probe(wanted, Duration::ZERO));
+    }
 }
