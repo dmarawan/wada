@@ -1,0 +1,30 @@
+name: wada-hyprland
+
+# The package takes about 20 minutes to build, so it runs only when it or
+# the guest side of the display changes.
+on:
+  push:
+    branches: [main]
+    paths: ['packaging/arch/wada-hyprland/**', 'crates/wada-display/**', '.github/workflows/wada-hyprland.yml']
+  pull_request:
+    paths: ['packaging/arch/wada-hyprland/**', 'crates/wada-display/**', '.github/workflows/wada-hyprland.yml']
+  workflow_dispatch:
+
+jobs:
+  build-and-serve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the round trip test
+        run: |
+          cargo test --locked -p wada-display --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .target.name == "wada_display") | .executable' \
+            > "$RUNNER_TEMP/test-binary"
+          cp "$(cat "$RUNNER_TEMP/test-binary")" "$RUNNER_TEMP/wada-display-test"
+      - name: Build the package and serve its headless output
+        run: |
+          docker run --rm -v "$PWD:/src:ro" \
+            -v "$RUNNER_TEMP/wada-display-test:/wada-display-test:ro" \
+            archlinux:latest bash /src/packaging/arch/wada-hyprland/ci.sh

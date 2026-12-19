@@ -1,0 +1,58 @@
+pkgname=wada-hyprland
+_hyprland=0.57.2
+_aquamarine=0.16.0
+pkgver=$_hyprland
+pkgrel=1
+pkgdesc='Hyprland built to run headless on the GPU of a Hyper-V guest, for the Wada display'
+arch=('x86_64')
+url='https://github.com/dmarawan/wada'
+license=('BSD-3-Clause')
+# The patched binary shares everything but Aquamarine with the system
+# Hyprland: its data files, hyprctl and the hypr* libraries. Rebuild this
+# package whenever Arch rebuilds hyprland.
+depends=("hyprland>=$_hyprland" 'mesa')
+makedepends=('cmake' 'git' 'glaze' 'hyprland-protocols' 'hyprwayland-scanner'
+             'ninja' 'wayland-protocols' 'xorgproto')
+options=('!debug')
+source=("hyprland-$_hyprland.tar.gz::https://github.com/hyprwm/Hyprland/releases/download/v$_hyprland/source-v$_hyprland.tar.gz"
+        "aquamarine::git+https://github.com/hyprwm/aquamarine.git#tag=v$_aquamarine"
+        'aquamarine-shm-allocator.patch'
+        'hyprland-headless-surfaceless.patch')
+sha256sums=('34dbec0738ab88c8228caf89385662688ab1601ea58fbe5c60a6b6ab383db46d'
+            'SKIP'
+            '7fd6cdd82fb195f40cbdf27a24354e28e9af42a1d733fe859d87061598e09884'
+            '817275f3a01c1c4894aa86757040fe45e67bfac6596495b8b075a8751b146e94')
+
+# Aquamarine goes in its own directory so the system Hyprland keeps
+# loading the unpatched library.
+_libdir=/usr/lib/wada-hyprland
+
+prepare() {
+    patch -d aquamarine -p1 < aquamarine-shm-allocator.patch
+    patch -d hyprland-source -p1 < hyprland-headless-surfaceless.patch
+}
+
+build() {
+    cmake -S aquamarine -B build-aq -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$srcdir/aq"
+    cmake --build build-aq
+    cmake --install build-aq
+
+    PKG_CONFIG_PATH="$srcdir/aq/lib/pkgconfig" \
+    cmake -S hyprland-source -B build-hl -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+        -DCMAKE_INSTALL_RPATH="$_libdir" \
+        -DNO_TESTS=ON
+    cmake --build build-hl --target Hyprland
+}
+
+package() {
+    install -Dm755 build-hl/Hyprland "$pkgdir/usr/bin/wada-hyprland"
+    install -d "$pkgdir$_libdir"
+    cp -a "$srcdir"/aq/lib/libaquamarine.so.* "$pkgdir$_libdir/"
+    install -Dm644 hyprland-source/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE.hyprland"
+    install -Dm644 aquamarine/LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE.aquamarine"
+}
