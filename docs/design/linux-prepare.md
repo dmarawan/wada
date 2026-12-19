@@ -114,23 +114,12 @@ virtio devices.
     appears, so a VM without a GPU never waits for it. systemd creates the
     empty `/usr/lib/wsl` directory the first time it mounts there; undo
     leaves that directory.
-  - `/etc/profile.d/wada-hyperv.sh` sets `GALLIUM_DRIVER=d3d12` and puts
-    `/usr/lib/wsl/lib` on `LD_LIBRARY_PATH` only under Hyper-V with
-    `/dev/dxg` (dxgkrnl loaded) and the libraries mounted. The FAT32 disk
-    holds no symlinks, so the library path stands in for WSL's
-    `ld.so.conf` entry, and `ldconfig` is never run in the VM, where it
-    would rewrite the native boot's cache. Everything started from the
-    login session gets it. Hyprland itself must not: on `hyperv_drm` it
-    crashed with d3d12, so the session script below
-    drops the setting before it starts Hyprland.
-  - When Hyprland is installed, `/usr/local/share/wayland-sessions/hyprland.desktop`
-    shadows Hyprland's own entry (`/usr/local/share` comes first in
-    `XDG_DATA_DIRS`) and runs `/usr/local/lib/wada/hyprland-session`.
-    Under Hyper-V with `/dev/dxg`, the libraries, the `wada-hyprland`
-    package and the Wada display window waiting (`wada-display probe`),
-    the script starts `wada-hyprland` on d3d12 as the whole session, and
-    puts the d3d12 setting in the user manager for the apps uwsm starts.
-    Anywhere else it runs `start-hyprland` as the original entry does.
+  - The Arch `wada` package owns `/usr/local/share/wayland-sessions/hyprland.desktop`
+    and `/usr/lib/wada/hyprland-session`. The entry takes precedence over
+    Hyprland's entry in `/usr/share`. Pacman removal reveals the original.
+    Only a successful GPU and viewer probe selects
+    `start-hyprland --path /usr/bin/wada-hyprland` with d3d12. Stock
+    Hyprland on hyperv_drm crashes with a login-wide d3d12 override.
   - dxgkrnl itself is out of tree and not Wada's to build: a kernel without
     it is a note naming the dxgkrnl-dkms package.
 - Then `systemctl daemon-reload` (fstab and the drop-ins), then the
@@ -138,6 +127,26 @@ virtio devices.
 
 A Wada file that already exists with exactly Wada's contents is left as it
 is and not recorded. A file of that name with other contents is refused.
+
+### Upgrading a guest prepared by an earlier build
+
+Ordinary upgrades only need pacman. If prepare previously created the
+profile or session files, retire those journal entries once with
+`sudo wada prepare --undo --legacy-display` and log in again. If the old
+desktop entry blocks installation, run the new binary from the verified
+package **before** installing it (one Wada package in the directory):
+
+```sh
+tmp=$(mktemp -d)
+bsdtar -C "$tmp" -xf ./wada-[0-9]*.pkg.tar.zst usr/bin/wada
+sudo "$tmp/usr/bin/wada" prepare --undo --legacy-display
+sudo pacman -U ./wada-[0-9]*.pkg.tar.zst
+```
+
+This confirmed partial undo works inside a VM. It checks all three legacy
+paths against the journal before removing anything, leaves unrelated files
+and boot changes alone, and runs no system commands. Never use pacman's
+overwrite flag to bypass a conflict. Full apply and undo remain native-only.
 
 ## Warnings only
 

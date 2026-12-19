@@ -196,6 +196,7 @@ fn request(apply: bool, undo: bool) -> Request {
     Request {
         apply,
         undo,
+        legacy_display: false,
         yes: true,
         guards: if undo { vec![] } else { guards() },
     }
@@ -554,7 +555,7 @@ fn hyperv_files_apply_and_undo_with_a_shared_new_directory() {
     loadable.extend(hyperv::MODULES);
     fake.kernel("/usr/lib/modules", "6.12.1-arch1-1", &[], &loadable);
     fake.dir("/etc/udev");
-    // Hyprland: graphics and Hyper-V both write into the missing profile.d.
+    // Only the VMware fallback still needs a profile.
     fake.write("/usr/bin/Hyprland", "");
     let before = fake.snapshot();
     let plan = inspect(fake.root(), &[]).unwrap();
@@ -568,7 +569,7 @@ fn hyperv_files_apply_and_undo_with_a_shared_new_directory() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(created, [true, false]);
+    assert_eq!(created, [true]);
 
     let mut system = Recorder::default();
     let out = run(&fake, &plain(false, false), 0, &mut system).unwrap();
@@ -576,10 +577,7 @@ fn hyperv_files_apply_and_undo_with_a_shared_new_directory() {
         out.contains("Create /etc/mkinitcpio.conf.d/wada-hyperv.conf:\n      MODULES+=(hv_vmbus?"),
         "{out}"
     );
-    assert!(
-        out.contains("Create /etc/profile.d/wada-hyperv.sh:\n      if [ "),
-        "{out}"
-    );
+    assert!(!out.contains(hyperv::PROFILE));
     run(&fake, &plain(true, false), 0, &mut system).unwrap();
     assert_eq!(
         system.commands,
@@ -587,7 +585,7 @@ fn hyperv_files_apply_and_undo_with_a_shared_new_directory() {
     );
     assert_eq!(fake.read(hyperv::MOUNT), hyperv::MOUNT_CONTENTS);
     assert_eq!(fake.read(hyperv::UDEV_RULE), hyperv::UDEV_CONTENTS);
-    assert_eq!(fake.read(hyperv::PROFILE), hyperv::PROFILE_CONTENTS);
+    assert!(!fake.path(hyperv::PROFILE).exists());
     assert!(
         fake.read(hyperv::MKINITCPIO_DROPIN)
             .contains("MODULES+=(hv_vmbus?")
@@ -600,4 +598,55 @@ fn hyperv_files_apply_and_undo_with_a_shared_new_directory() {
         ["systemctl daemon-reload", "mkinitcpio -P"]
     );
     assert_eq!(fake.snapshot(), before);
+}
+
+#[test]
+fn guest_can_retire_only_unmodified_journaled_display_files() {
+    let fake = Fake::arch();
+    fake.dir("/etc/profile.d");
+    fake.dir("/usr/local/lib");
+    fake.dir("/usr/local/share");
+    let mut plan = inspect(fake.root(), &[]).unwrap();
+    let original = plan.changes.clone();
+    for path in [
+        hyperv::PROFILE,
+        hyperv::SESSION_SCRIPT,
+        hyperv::SESSION_ENTRY,
+    ] {
+        plan.changes
+            .push(files::plan(fake.root(), path, "old").unwrap().unwrap());
+    }
+    let mut system = Recorder::default();
+    apply(fake.root(), &plan, &mut system).unwrap();
+    system.commands.clear();
+    system.virt = Some("microsoft".into());
+    let request = Request {
+        legacy_display: true,
+        ..plain(false, true)
+    };
+    assert!(run(&fake, &request, 1000, &mut system).is_err());
+    fake.write(hyperv::PROFILE, "edited");
+    let before = fake.snapshot();
+    assert!(run(&fake, &request, 0, &mut system).is_err());
+    assert_eq!(before, fake.snapshot());
+    fake.write(hyperv::PROFILE, "old");
+    run(&fake, &request, 0, &mut system).unwrap();
+    for path in [
+        hyperv::PROFILE,
+        hyperv::SESSION_SCRIPT,
+        hyperv::SESSION_ENTRY,
+    ] {
+        assert!(!fake.path(path).exists());
+    }
+    assert_eq!(
+        journal::load(fake.root()).unwrap().unwrap().changes,
+        original
+    );
+    fake.write(hyperv::SESSION_ENTRY, "packaged");
+    run(&fake, &request, 0, &mut system).unwrap();
+    assert!(system.commands.is_empty());
+    assert!(run(&fake, &plain(false, true), 0, &mut system).is_err());
+    system.virt = None;
+    run(&fake, &plain(false, true), 0, &mut system).unwrap();
+    assert_eq!(fake.read(hyperv::SESSION_ENTRY), "packaged");
 }

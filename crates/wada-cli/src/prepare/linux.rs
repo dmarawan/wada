@@ -33,6 +33,7 @@ pub use journal::Journal;
 pub struct Request {
     pub apply: bool,
     pub undo: bool,
+    pub legacy_display: bool,
     pub yes: bool,
     pub guards: Vec<String>,
 }
@@ -317,6 +318,70 @@ fn verify_undo(root: &Path, change: &Change) -> Result<()> {
     }
 }
 
+// A package upgrade can happen inside the VM. Limit this exception to
+// undoing three journaled file creations, never boot changes or commands.
+// Reuse File's hash and directory checks rather than admitting a general
+// delete operation or treating an unjournaled file as ours by name.
+fn retire_display(
+    root: &Path,
+    request: &Request,
+    confirm: &mut dyn FnMut(&str) -> Result<bool>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    ensure!(
+        request.undo && !request.apply,
+        "--legacy-display requires --undo"
+    );
+    let mut journal = journal::load(root)?.context("no Linux preparation journal to undo")?;
+    let selected: Vec<_> = journal
+        .changes
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(i, c)| hyperv::legacy_display(c).then_some(i))
+        .collect();
+    if selected.is_empty() {
+        writeln!(out, "No legacy display files to remove.")?;
+        return Ok(());
+    }
+    for &i in &selected {
+        for line in journal.changes[i].describe(true) {
+            writeln!(out, "  {line}")?;
+        }
+    }
+    if !request.yes && !confirm("UNDO")? {
+        bail!("cancelled without changes");
+    }
+    let _lock = journal::lock(root, false)?;
+    ensure!(
+        journal::load(root)?.as_ref() == Some(&journal),
+        "the journal changed. Review the undo again"
+    );
+    for &i in &selected {
+        verify_undo(root, &journal.changes[i])?;
+    }
+    // Descending indices keep earlier entries stable. A crash before
+    // save is retryable because undo also accepts an absent file.
+    for i in selected {
+        let Change::File {
+            path,
+            sha256,
+            created_dir,
+            ..
+        } = journal.changes.remove(i)
+        else {
+            bail!("expected a display file");
+        };
+        files::remove(root, &path, &sha256, created_dir)?;
+        journal::save(root, &journal)?;
+    }
+    writeln!(
+        out,
+        "Removed the old display files. Other preparation is unchanged."
+    )?;
+    Ok(())
+}
+
 /// The whole command: checks, plan, confirmation, then apply or undo.
 pub fn execute(
     root: &Path,
@@ -332,6 +397,9 @@ pub fn execute(
             euid == 0,
             "--apply and --undo change system files. Run as root: sudo wada prepare ..."
         );
+    }
+    if request.legacy_display {
+        return retire_display(root, request, confirm, out);
     }
     let vm = checks::virtualization(root, system);
     if let Some(kind) = &vm {

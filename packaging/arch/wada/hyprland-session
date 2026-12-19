@@ -1,0 +1,41 @@
+#!/bin/sh
+# The headless compositor is invisible without a waiting viewer. Check
+# both the viewer and the compositor ABI before committing to this path.
+wsl=/usr/lib/wsl/lib
+gpu_session() {
+    [ "$(systemd-detect-virt --vm 2>/dev/null)" = microsoft ] &&
+        [ -e /dev/disk/by-label/WADAGPU ] || return 1
+    # Autologin can come before udev has loaded dxgkrnl and mounted the disk.
+    i=0
+    while { [ ! -e /dev/dxg ] || [ ! -e "$wsl/libd3d12.so" ]; } && [ "$i" -lt 20 ]; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+    if [ ! -e /dev/dxg ]; then
+        echo "wada: no /dev/dxg (is dxgkrnl-dkms installed?); starting Hyprland" >&2
+    elif [ ! -e "$wsl/libd3d12.so" ]; then
+        echo "wada: the GPU disk is not mounted at /usr/lib/wsl; starting Hyprland" >&2
+    elif ! /usr/bin/wada-hyprland --version >/dev/null 2>&1; then
+        echo "wada: wada-hyprland does not start (built for other Hyprland libraries?); starting Hyprland" >&2
+    elif ! wada-display probe; then
+        echo "wada: no Wada display window answered; starting Hyprland" >&2
+    else
+        return 0
+    fi
+    return 1
+}
+if gpu_session; then
+    export GALLIUM_DRIVER=d3d12 LD_LIBRARY_PATH="$wsl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    # Apps that uwsm starts take the user manager's environment.
+    systemctl --user set-environment GALLIUM_DRIVER=d3d12 "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+    # The launcher supplies the watchdog fd even for a custom compositor.
+    exec /usr/bin/start-hyprland --path /usr/bin/wada-hyprland "$@"
+fi
+# An earlier prepare exported this for every login. Stock Hyprland on
+# hyperv_drm crashes if it inherits the d3d12 setting.
+if [ "$GALLIUM_DRIVER" = d3d12 ]; then
+    unset GALLIUM_DRIVER
+    LD_LIBRARY_PATH=$(printf %s "$LD_LIBRARY_PATH" | sed "s#$wsl:\{0,1\}##")
+    if [ -n "$LD_LIBRARY_PATH" ]; then export LD_LIBRARY_PATH; else unset LD_LIBRARY_PATH; fi
+fi
+exec /usr/bin/start-hyprland "$@"

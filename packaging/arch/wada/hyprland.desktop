@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Hyprland
+Comment=Hyprland with the Wada display when available
+TryExec=/usr/bin/start-hyprland
+Exec=/usr/lib/wada/hyprland-session
+Type=Application
+DesktopNames=Hyprland
