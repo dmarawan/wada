@@ -138,7 +138,7 @@ pub const SESSION_ENTRY_CONTENTS: &str = "# Written by wada prepare: Hyprland's 
 
 // The probe asks the Wada window itself: wada-hyprland has no screen of its
 // own, so without the window the desktop would be invisible. Hyprland on
-// hyperv_drm crashes with d3d12 (seen on a GTX 1650 share), which an older
+// hyperv_drm crashes with d3d12 (seen), which an older
 // profile.d script exported for the whole session, so that branch drops it.
 pub const SESSION_SCRIPT_CONTENTS: &str = "# Written by wada prepare: under Hyper-V with a GPU share and the Wada display\n\
     # window waiting, the session runs wada-hyprland, Hyprland built to draw\n\

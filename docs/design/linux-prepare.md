@@ -121,7 +121,7 @@ virtio devices.
     `ld.so.conf` entry, and `ldconfig` is never run in the VM, where it
     would rewrite the native boot's cache. Everything started from the
     login session gets it. Hyprland itself must not: on `hyperv_drm` it
-    crashed with d3d12 on a GTX 1650 share, so the session script below
+    crashed with d3d12, so the session script below
     drops the setting before it starts Hyprland.
   - When Hyprland is installed, `/usr/local/share/wayland-sessions/hyprland.desktop`
     shadows Hyprland's own entry (`/usr/local/share` comes first in

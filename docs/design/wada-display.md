@@ -58,7 +58,7 @@ Ordered so each step can be checked before the next. Steps 1 and 5 need
 the owner's PC. The rest builds and tests in CI, with llvmpipe standing in
 for the GPU on the same surfaceless EGL path.
 
-1. **GPU partition in the guest.** Done: D3D12 on a GTX 1650 share, 1080p readback 2.6 ms. Enroll with the GPU, then follow
+1. **GPU partition in the guest.** Done: D3D12, 1080p readback 2.6 ms. Enroll with the GPU, then follow
    [Bring up the guest in layers](hyperv-gpu-p.md#bring-up-the-guest-in-layers).
    Done when `wada-display gpu-probe` prints a D3D12 renderer and its
    1080p readback time. It refuses software renderers.
